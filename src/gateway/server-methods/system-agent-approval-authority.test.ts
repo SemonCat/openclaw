@@ -1,8 +1,13 @@
 // Covers exact delegated approval authority and closure fences.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, type TestContext } from "vitest";
 import { createDeferred } from "../../../test/helpers/promise.js";
 import { createOperationalRunInstanceRef } from "../../agents/admitted-run-context.js";
 import { withGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import {
   claimAgentRunDelegatedAuthority,
   claimAgentRunApprovalAuthority,
@@ -12,6 +17,7 @@ import {
 } from "../../infra/agent-run-registry.js";
 import type { ExecApprovalDecision } from "../../infra/exec-approvals.js";
 import type { SystemAgentApprovalRequestPayload } from "../../infra/system-agent-approvals.js";
+import type { SystemAgentOperation } from "../../system-agent/operation-types.js";
 import { createAgentRuntimeApprovalAuthorityValidator } from "../agent-runtime-approval-authority.js";
 import { createTestApprovalManager } from "../exec-approval-manager.test-support.js";
 import type { WorkerSessionTurnClaim } from "../worker-environments/placement-record.js";
@@ -21,6 +27,7 @@ import type { GatewayRequestContext } from "./types.js";
 
 afterEach(() => {
   resetAgentRunRegistryForTest();
+  clearRuntimeConfigSnapshot();
 });
 
 function approvalSession(
@@ -61,7 +68,135 @@ async function queueDelegatedApproval(
   return resolution.id;
 }
 
+function delegatedApproval(
+  testContext: TestContext,
+  resolveOperatorApproval = vi.fn().mockResolvedValue(null),
+  worker?: { active: boolean },
+  events = true,
+  operation: SystemAgentOperation = { kind: "gateway-restart" },
+) {
+  const proposal = { operation, hash: "a".repeat(64) };
+  const session = approvalSession(proposal, resolveOperatorApproval);
+  const sessionId = worker ? "delegate-worker" : "delegate";
+  const sessions = new Map([[sessionId, session]]);
+  const manager = createTestApprovalManager<SystemAgentApprovalRequestPayload>(testContext, {
+    approvalKind: "system-agent",
+    resolveAllowedDecisions: (request) => request.allowedDecisions,
+    validateAgentRuntimeDelegatedAuthority: (authority) =>
+      validateAgentRunDelegatedAuthority(authority) && (worker?.active ?? true),
+  });
+  const publishResolved = vi.fn();
+  const context = {
+    systemAgentApprovalManager: manager,
+    broadcast: vi.fn(),
+    ...(events ? { approvalEvents: { publishRequested: vi.fn(), publishResolved } } : {}),
+    ...(worker ? { validateAgentRuntimeApprovalAuthority: () => worker.active } : {}),
+  } as unknown as GatewayRequestContext;
+  const operationalRunInstance = createOperationalRunInstanceRef(
+    worker ? "delegated-worker-run" : "delegated-run",
+  );
+  const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
+  const queue = (workerTurnClaim?: WorkerSessionTurnClaim, fullPermission?: boolean) =>
+    withGatewayToolCallerIdentity(
+      {
+        agentId: "main",
+        sessionKey: "agent:main:main",
+        operationalRunInstance,
+        ...(workerTurnClaim ? { workerTurnClaim } : {}),
+        ...(fullPermission === undefined
+          ? {}
+          : {
+              fullPermission,
+              assertAutoApproveChangesCurrent: fullPermission ? () => {} : undefined,
+            }),
+      },
+      () =>
+        queueDelegatedApproval({
+          context,
+          sessions,
+          session,
+          sessionId,
+          delegation: { agentId: "main", sessionKey: "agent:main:main" },
+          proposal,
+        }),
+    );
+  return { proposal, session, manager, publishResolved, authority, queue };
+}
+
 describe("prepareDelegatedSystemAgentApproval", () => {
+  const grantChanges: [SystemAgentOperation, OpenClawConfig | undefined, string[]][] = [
+    [
+      {
+        kind: "config-set",
+        path: "agents.entries.research.tools.openclaw.autoApproveChanges",
+        value: "true",
+      },
+      { agents: { entries: { research: { tools: { openclaw: { autoApproveChanges: false } } } } } },
+      [
+        "from false to true",
+        "Approving saves standing authorization",
+        "future permitted delegated changes",
+        "operator configuration",
+      ],
+    ],
+    ...[true, false].map((global): [SystemAgentOperation, OpenClawConfig, string[]] => [
+      { kind: "config-unset", path: "agents.entries.research.tools.openclaw.autoApproveChanges" },
+      {
+        tools: { openclaw: { autoApproveChanges: global } },
+        agents: { entries: { research: { tools: { openclaw: { autoApproveChanges: !global } } } } },
+      },
+      [
+        `inherit tools.openclaw.autoApproveChanges: ${global}`,
+        global ? "standing authorization" : "individual approval",
+      ],
+    ]),
+    [
+      { kind: "config-unset", path: "tools.openclaw.autoApproveChanges" },
+      { tools: { openclaw: { autoApproveChanges: false } } },
+      ["removes tools.openclaw.autoApproveChanges", "Full Access", "per-agent overrides"],
+    ],
+    [
+      { kind: "config-set", path: "agents.entries.research.tools", value: "{}" },
+      undefined,
+      [
+        "may change tools.openclaw.autoApproveChanges or its per-agent overrides",
+        "future approval behavior",
+        "Review",
+      ],
+    ],
+    [
+      { kind: "config-set", path: "tools.openclaw.autoApproveChanges", value: "true" },
+      undefined,
+      ["sets tools.openclaw.autoApproveChanges to true", "Approving saves standing authorization"],
+    ],
+  ];
+  it.for(grantChanges)(
+    "delivers actionable grant-change guidance in the exact approval: %j",
+    async ([operation, config, parts], testContext) => {
+      if (config) {
+        setRuntimeConfigSnapshot(config);
+      }
+      const { manager, session, queue } = delegatedApproval(
+        testContext,
+        vi.fn().mockResolvedValue(null),
+        undefined,
+        false,
+        operation,
+      );
+      const id = await queue(undefined, true);
+      try {
+        const record = await manager.getSnapshot(id);
+        for (const part of parts) {
+          expect(record?.request.description).toContain(part);
+        }
+        expect(record?.request.description).toContain("autoApproveChanges");
+      } finally {
+        await manager.expire(id);
+        await session.pendingApproval?.completion;
+      }
+    },
+  );
+
   const workerTurnClaim = (claimId: string): WorkerSessionTurnClaim => ({
     sessionId: "delegate-worker",
     claimId,
@@ -124,54 +259,52 @@ describe("prepareDelegatedSystemAgentApproval", () => {
     );
   });
 
-  it("rechecks authority after queued approval work before the final effect", async (testContext) => {
-    const proposal = {
-      operation: { kind: "gateway-restart" as const },
-      hash: "b".repeat(64),
-    };
-    const applyStarted = createDeferred();
-    const releaseApply = createDeferred();
-    const applyEffect = vi.fn();
-    const resolveOperatorApproval = vi.fn(
-      async (
-        _decision: "allow-once" | "allow-always" | "deny" | null,
-        _proposalHash: string,
-        beforePersistentApply?: () => void,
-      ) => {
-        if (_decision === null) {
+  it.for(["local-run", "wire-run", "wire-tool"] as const)(
+    "rechecks %s authority after queued approval work before the final effect",
+    async (owner, testContext) => {
+      const proposal = {
+        operation: { kind: "gateway-restart" as const },
+        hash: "b".repeat(64),
+      };
+      const applyStarted = createDeferred();
+      const releaseApply = createDeferred();
+      const applyEffect = vi.fn();
+      const resolveOperatorApproval = vi.fn(
+        async (
+          _decision: "allow-once" | "allow-always" | "deny" | null,
+          _proposalHash: string,
+          beforePersistentApply?: () => void,
+        ) => {
+          if (_decision === null) {
+            return null;
+          }
+          applyStarted.resolve();
+          await releaseApply.promise;
+          beforePersistentApply?.();
+          applyEffect();
           return null;
-        }
-        applyStarted.resolve();
-        await releaseApply.promise;
-        beforePersistentApply?.();
-        applyEffect();
-        return null;
-      },
-    );
-    const session = approvalSession(proposal, resolveOperatorApproval);
-    const sessions = new Map([["delegate-race", session]]);
-    const manager = createTestApprovalManager<SystemAgentApprovalRequestPayload>(testContext, {
-      approvalKind: "system-agent",
-      resolveAllowedDecisions: (request) => request.allowedDecisions,
-      validateAgentRuntimeDelegatedAuthority: validateAgentRunDelegatedAuthority,
-    });
-    const publishResolved = vi.fn();
-    const context = {
-      systemAgentApprovalManager: manager,
-      broadcast: vi.fn(),
-      approvalEvents: { publishRequested: vi.fn(), publishResolved },
-    } as unknown as GatewayRequestContext;
-    const operationalRunInstance = createOperationalRunInstanceRef("delegated-run-race");
-    const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
+        },
+      );
+      const session = approvalSession(proposal, resolveOperatorApproval);
+      const sessions = new Map([["delegate-race", session]]);
+      const manager = createTestApprovalManager<SystemAgentApprovalRequestPayload>(testContext, {
+        approvalKind: "system-agent",
+        resolveAllowedDecisions: (request) => request.allowedDecisions,
+        validateAgentRuntimeDelegatedAuthority: validateAgentRunDelegatedAuthority,
+      });
+      const publishResolved = vi.fn();
+      const context = {
+        systemAgentApprovalManager: manager,
+        broadcast: vi.fn(),
+        approvalEvents: { publishRequested: vi.fn(), publishResolved },
+        validateAgentRuntimeApprovalAuthority: createAgentRuntimeApprovalAuthorityValidator(),
+      } as unknown as GatewayRequestContext;
+      const operationalRunInstance = createOperationalRunInstanceRef("delegated-run-race");
+      const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
+      const controller = new AbortController();
 
-    let approvalId: string | undefined;
-    await withGatewayToolCallerIdentity(
-      {
-        agentId: "main",
-        sessionKey: "agent:main:main",
-        operationalRunInstance,
-      },
-      async () => {
+      let approvalId: string | undefined;
+      const queue = async () => {
         approvalId = await queueDelegatedApproval({
           context,
           sessions,
@@ -179,26 +312,54 @@ describe("prepareDelegatedSystemAgentApproval", () => {
           sessionId: "delegate-race",
           delegation: { agentId: "main", sessionKey: "agent:main:main" },
           proposal,
+          ...(owner.startsWith("wire-")
+            ? {
+                trustedAgentRuntime: {
+                  kind: "agentRuntime" as const,
+                  agentId: "main",
+                  sessionKey: "agent:main:main",
+                  operationalRunInstance,
+                  fullPermission: true,
+                  delegatedAuthority: {
+                    kind: "local" as const,
+                    ...claimAgentRunApprovalAuthority(authority, [controller.signal]),
+                  },
+                },
+              }
+            : {}),
         });
-      },
-    );
+      };
+      if (owner.startsWith("wire-")) {
+        // Wire posture alone cannot replace 11.4's host-held automatic grant.
+        await queue();
+      } else {
+        await withGatewayToolCallerIdentity(
+          { agentId: "main", sessionKey: "agent:main:main", operationalRunInstance },
+          queue,
+        );
+      }
 
-    expect(await manager.resolve(approvalId!, "allow-once", "operator-ui")).toBe(true);
-    await applyStarted.promise;
-    expect(releaseAgentRunDelegatedAuthority(authority)).toBe(true);
-    releaseApply.resolve();
-    const result = resolveOperatorApproval.mock.results[0]?.value;
-    await expect(result).rejects.toThrow("system-agent approval authority is no longer active");
-    expect(applyEffect).not.toHaveBeenCalled();
-    await vi.waitFor(() =>
-      expect(publishResolved).toHaveBeenCalledWith(
-        "system-agent",
-        expect.objectContaining({ applicationStatus: "not-applied" }),
-      ),
-    );
-  });
+      expect(await manager.resolve(approvalId!, "allow-once", "operator-ui")).toBe(true);
+      await applyStarted.promise;
+      if (owner === "wire-tool") {
+        controller.abort();
+      } else {
+        expect(releaseAgentRunDelegatedAuthority(authority)).toBe(true);
+      }
+      releaseApply.resolve();
+      const result = resolveOperatorApproval.mock.results[0]?.value;
+      await expect(result).rejects.toThrow("system-agent approval authority is no longer active");
+      expect(applyEffect).not.toHaveBeenCalled();
+      await vi.waitFor(() =>
+        expect(publishResolved).toHaveBeenCalledWith(
+          "system-agent",
+          expect.objectContaining({ applicationStatus: "not-applied" }),
+        ),
+      );
+    },
+  );
 
-  it.each(["run", "tool", "gateway", "worker", "session", "wire-run", "wire-tool"] as const)(
+  it.each(["run", "tool", "gateway", "worker", "session", "grant"] as const)(
     "fences Full Access when its %s closes during apply preparation",
     async (owner) => {
       const started = createDeferred();
@@ -227,6 +388,7 @@ describe("prepareDelegatedSystemAgentApproval", () => {
       } as unknown as SystemAgentChatSession;
       const sessions = new Map([["delegate-full", session]]);
       let workerActive = true;
+      let grantActive = true;
       const context = {
         systemAgentSessions: sessions,
         validateAgentRuntimeApprovalAuthority: () => workerActive,
@@ -235,64 +397,52 @@ describe("prepareDelegatedSystemAgentApproval", () => {
       const operationalRunInstance = createOperationalRunInstanceRef("full-access-run");
       const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
       const controller = new AbortController();
-      const resolve = () =>
-        resolveTestProposal({
-          context,
-          sessions,
-          session,
-          sessionId: "delegate-full",
-          delegation: { agentId: "main", sessionKey: "agent:main:main" },
-          proposal,
-          ...(owner.startsWith("wire-")
-            ? {
-                trustedAgentRuntime: {
-                  kind: "agentRuntime" as const,
-                  agentId: "main",
-                  sessionKey: "agent:main:main",
-                  operationalRunInstance,
-                  fullPermission: true,
-                  delegatedAuthority: {
-                    kind: "local" as const,
-                    ...claimAgentRunApprovalAuthority(authority, [controller.signal]),
-                  },
-                },
-              }
-            : {}),
-        });
-      if (owner.startsWith("wire-")) {
-        context.validateAgentRuntimeApprovalAuthority =
-          createAgentRuntimeApprovalAuthorityValidator();
-      }
-      const pending = owner.startsWith("wire-")
-        ? resolve()
-        : withGatewayToolCallerIdentity(
-            {
-              agentId: "main",
-              sessionKey: "agent:main:main",
-              operationalRunInstance,
-              approvalAuthority: authority,
-              fullPermission: true,
-              gatewayContextResolver: () => liveContext,
-              approvalSignals: [controller.signal],
-              ...(owner === "worker" ? { workerTurnClaim: workerTurnClaim("full-turn") } : {}),
-            },
-            resolve,
-          );
+      const pending = withGatewayToolCallerIdentity(
+        {
+          agentId: "main",
+          sessionKey: "agent:main:main",
+          operationalRunInstance,
+          approvalAuthority: authority,
+          assertAutoApproveChangesCurrent: () => {
+            if (!grantActive) {
+              throw new Error("delegation grant revoked");
+            }
+          },
+          gatewayContextResolver: () => liveContext,
+          approvalSignals: [controller.signal],
+          ...(owner === "worker" ? { workerTurnClaim: workerTurnClaim("full-turn") } : {}),
+        },
+        () =>
+          resolveTestProposal({
+            context,
+            sessions,
+            session,
+            sessionId: "delegate-full",
+            delegation: { agentId: "main", sessionKey: "agent:main:main" },
+            proposal,
+          }),
+      );
       await started.promise;
-      if (owner === "run" || owner === "wire-run") {
+      if (owner === "run") {
         releaseAgentRunDelegatedAuthority(authority);
-      } else if (owner === "tool" || owner === "wire-tool") {
+      } else if (owner === "tool") {
         controller.abort();
       } else if (owner === "gateway") {
         liveContext = { ...context };
       } else if (owner === "worker") {
         workerActive = false;
+      } else if (owner === "grant") {
+        grantActive = false;
       } else {
         sessions.set("delegate-full", { ...session });
       }
       release.resolve();
 
-      await expect(pending).rejects.toThrow("system-agent approval authority is no longer active");
+      await expect(pending).rejects.toThrow(
+        owner === "grant"
+          ? "delegation grant revoked"
+          : "system-agent approval authority is no longer active",
+      );
       expect(effect).not.toHaveBeenCalled();
     },
   );

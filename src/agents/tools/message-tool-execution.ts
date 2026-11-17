@@ -31,6 +31,7 @@ import { withChannelReadAuthority } from "../../shared/channel-read-authority.js
 import { resolveSessionAgentId } from "../agent-scope.js";
 import { runWithAgentToolSourceExecutionScope } from "../agent-tool-source-execution-guard.js";
 import * as embeddedMessageDelivery from "../embedded-agent-message-delivery.js";
+import { resolveMessageToolSourceReplyFinal } from "../embedded-agent-message-tool-source-reply.js";
 import { createSandboxBridgeReadFile } from "../sandbox-media-paths.js";
 import { captureAgentWorkspaceReadiness } from "../workspace-readiness.js";
 import { type AnyAgentTool, jsonResult, readToolStringParam } from "./common.js";
@@ -302,6 +303,10 @@ function* createMessageToolSteps(
         );
       }
       const requestedFinal = consumeSourceReplyFinalControl(params);
+      const sourceReplyFinal =
+        action === "send"
+          ? resolveMessageToolSourceReplyFinal({ final: requestedFinal })
+          : requestedFinal;
 
       const suppressedVisiblePayloadReason = sanitizeMessageToolVisiblePayload(
         params,
@@ -550,7 +555,6 @@ function* createMessageToolSteps(
         : params;
       const hasExactSourceTurn =
         action === "send" &&
-        sourceReplySinkDeliveryMode === "message_tool_only" &&
         normalizeOptionalString(trustedTurnContext?.toolContext?.currentSourceTurnId) !== undefined;
       return await withChannelReadAuthority(
         action === "download-file" || scheduledRead || assertDashboardReadCurrent
@@ -597,7 +601,11 @@ function* createMessageToolSteps(
                   sourceReplyTranscriptOnly: options?.inputProvenance?.kind === "inter_session",
                   // Only an admitted channel source can arm terminal restart reconciliation.
                   // Source-less scheduled and ambient sends remain ordinary message actions.
-                  sourceReplyFinal: hasExactSourceTurn ? (requestedFinal ?? true) : undefined,
+                  sourceReplyFinal: hasExactSourceTurn
+                    ? sourceReplyFinal
+                    : action === "send" && sourceReplyFinal === false
+                      ? false
+                      : undefined,
                   sourceReplyToolCallId: hasExactSourceTurn ? toolCallId : undefined,
                   onActionDenied: (error, channel, receiptDiscriminator) =>
                     decisions.recordTypedDenial(
@@ -662,7 +670,7 @@ function* createMessageToolSteps(
             sessionKey: options?.agentSessionKey,
             toolContext,
             deliveredPayload: result.payload,
-            sourceReplyFinal: requestedFinal,
+            sourceReplyFinal,
             replyToIsExplicit: Boolean(readToolStringParam(actionParams, "replyTo")),
           };
           const currentSourceReply =
@@ -689,11 +697,11 @@ function* createMessageToolSteps(
             result,
             currentSourceReply,
           );
-          groupThread.record(result, sourceReply, currentSourceReply, requestedFinal);
+          groupThread.record(result, sourceReply, currentSourceReply, sourceReplyFinal);
           if (
             messageDelivery?.status === "settled" &&
             !messageDelivery.partialDelivery &&
-            requestedFinal !== false &&
+            sourceReplyFinal !== false &&
             !result.dryRun &&
             currentSourceReply
           ) {
