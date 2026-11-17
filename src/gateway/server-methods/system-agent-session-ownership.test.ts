@@ -2,16 +2,20 @@
 
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { awaitGateBeforeSettlement, createDeferred } from "../../../test/helpers/promise.js";
 import { createOperationalRunInstanceRef } from "../../agents/admitted-run-context.js";
 import { withGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
 import {
   claimAgentRunDelegatedAuthority,
   releaseAgentRunDelegatedAuthority,
+  validateAgentRunDelegatedAuthority,
 } from "../../infra/agent-run-registry.js";
+import type { SystemAgentApprovalRequestPayload } from "../../infra/system-agent-approvals.js";
 import { resetCommandQueueStateForTest } from "../../process/command-queue.test-support.js";
 import { SystemAgentWizardAnswerError } from "../../system-agent/chat-engine.js";
 import { createAgentRuntimeApprovalAuthorityValidator } from "../agent-runtime-approval-authority.js";
 import { createAgentRuntimeIdentity } from "../agent-runtime-identity-token.js";
+import { createTestApprovalFixture } from "../exec-approval-manager.test-support.js";
 import { systemAgentHandlers, type SystemAgentChatSession } from "./system-agent.js";
 import type { GatewayClient, GatewayRequestContext, RespondFn } from "./types.js";
 
@@ -203,11 +207,26 @@ afterEach(() => {
 });
 
 describe("openclaw.chat session ownership", () => {
-  it.each([true, false])(
+  it.for([true, false])(
     "uses the verified wire caller with supplied delegation=%s and refuses a closed run",
-    async (supplied) => {
+    async (supplied, testContext) => {
       const sessions = new Map<string, SystemAgentChatSession>();
       const context = makeContext(sessions);
+      const { manager, track } = createTestApprovalFixture<SystemAgentApprovalRequestPayload>(
+        testContext,
+        {
+          approvalKind: "system-agent",
+          resolveAllowedDecisions: (request) => request.allowedDecisions,
+          validateAgentRuntimeDelegatedAuthority: validateAgentRunDelegatedAuthority,
+        },
+      );
+      const approvalRequested = createDeferred<string>();
+      context.systemAgentApprovalManager = manager;
+      context.broadcast = vi.fn();
+      context.forwardSystemAgentApprovalRequest = async (event) => {
+        approvalRequested.resolve(event.id);
+        return true;
+      };
       context.validateAgentRuntimeApprovalAuthority =
         createAgentRuntimeApprovalAuthorityValidator();
       const operationalRunInstance = createOperationalRunInstanceRef("wire-owner-run");
@@ -238,13 +257,34 @@ describe("openclaw.chat session ownership", () => {
         expect(engine.handle).toHaveBeenCalledWith("inspect configuration");
         const proposal = { operation: { kind: "gateway-restart" }, hash: "a".repeat(64) };
         engine.getPendingOperatorProposal.mockReturnValue(proposal);
-        engine.resolveOperatorApproval.mockImplementation((_decision, _hash, guard) => {
+        engine.resolveOperatorApproval.mockImplementation((decision, _hash, guard) => {
+          if (decision !== "allow-once") {
+            return null;
+          }
           guard();
           return { text: "Applied", action: "none", applied: true };
         });
-        expect((await callChat(context, { ...params, message: "apply proposal" }, client)).ok).toBe(
-          true,
+        const applying = track(callChat(context, { ...params, message: "apply proposal" }, client));
+        const approvalId = await awaitGateBeforeSettlement(
+          approvalRequested.promise,
+          applying,
+          "wire proposal settled before requesting human approval",
         );
+        expect(engine.resolveOperatorApproval).not.toHaveBeenCalled();
+        expect(await manager.getSnapshot(approvalId)).toMatchObject({
+          request: {
+            proposalHash: proposal.hash,
+            agentId: "main",
+            sessionKey: "agent:main:wire-owner",
+            sessionId: params.sessionId,
+          },
+        });
+        expect(sessions.get(params.sessionId)?.pendingApproval).toMatchObject({
+          id: approvalId,
+          proposalHash: proposal.hash,
+        });
+        expect(await manager.resolve(approvalId, "allow-once", "operator-ui")).toBe(true);
+        expect((await applying).ok).toBe(true);
         expect(engine.resolveOperatorApproval).toHaveBeenCalledWith(
           "allow-once",
           proposal.hash,
