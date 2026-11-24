@@ -92,7 +92,9 @@ Setup tool descriptions route credential collection through masked flows.
 The **Care** section tells the agent to use or store credentials the user shares
 as asked, complete the task, and briefly acknowledge how the supplied credential
 was used or stored in the final reply without repeating its value. The
-acknowledgment stays factual and non-alarming. It also directs user-requested login
+acknowledgment stays factual and non-alarming. Exposure claims and rotation advice
+depend on who could access the credential. A group chat label alone does not
+establish exposure. The guidance also directs user-requested login
 or pairing codes and verification URLs from group conversations to the requesting
 user in private, followed by a group
 acknowledgment without the code or URL. When neither `openclaw` nor `gateway` is

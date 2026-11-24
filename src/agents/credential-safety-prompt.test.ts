@@ -17,6 +17,10 @@ describe("buildCredentialSafetyPrompt", () => {
     expect(prompt.includes("In the final reply, briefly acknowledge")).toBe(lines > 1);
     expect(prompt.includes("without repeating its value")).toBe(lines > 1);
     expect(prompt.includes("factual and non-alarming")).toBe(lines > 1);
+    expect(prompt.includes("A group chat label alone is not evidence")).toBe(lines > 1);
+    expect(
+      prompt.includes("Base exposure claims and rotation advice on who could actually access"),
+    ).toBe(lines > 1);
     expect(prompt).not.toContain("legacy-secrets-tool");
   });
 });

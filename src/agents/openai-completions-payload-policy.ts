@@ -1,5 +1,7 @@
+import { normalizeOpenAIFastMode } from "../llm/providers/openai-fast-mode.js";
 import { streamWithPayloadPatch } from "../llm/providers/stream-wrappers/stream-payload-utils.js";
 import { log } from "./embedded-agent-runner/logger.js";
+import { isMagpieCodexModel } from "./fast-mode.js";
 import { resolveAliasedParamValue, sanitizeExtraParamsRecord } from "./model-extra-params.js";
 import {
   getModelProviderRequestRouteFacts,
@@ -60,12 +62,16 @@ export function createOpenAICompletionsPayloadPolicyWrapper(
     resolveAliasedParamValue(sources, ["extra_body", "extraBody"]),
     "extra_body",
   );
+  const fastModeParam = resolveAliasedParamValue(sources, ["fastMode", "fast_mode"]);
   return (model, context, options) => {
+    if (model.api !== "openai-completions") {
+      return streamFn(model, context, options);
+    }
     const stripStore = shouldStripOpenAICompletionsStore(model);
-    if (
-      model.api !== "openai-completions" ||
-      (!configuredChatTemplateKwargs && !extraBody && !stripStore)
-    ) {
+    const fastMode = isMagpieCodexModel(model.provider, model.id)
+      ? normalizeOpenAIFastMode(fastModeParam)
+      : undefined;
+    if (!configuredChatTemplateKwargs && !extraBody && !stripStore && fastMode === undefined) {
       return streamFn(model, context, options);
     }
     return streamWithPayloadPatch(streamFn, model, context, options, (payload) => {
@@ -86,6 +92,9 @@ export function createOpenAICompletionsPayloadPolicyWrapper(
           );
         }
         Object.assign(payload, extraBody);
+      }
+      if (fastMode !== undefined) {
+        payload.service_tier = fastMode ? "priority" : "default";
       }
       if (stripStore) {
         delete payload.store;

@@ -11,7 +11,7 @@ export function buildCredentialSafetyPrompt(
     typeof input !== "string" && typeof input?.controlToolsAvailable === "boolean";
   return [
     knownAvailability &&
-      "Use or store credentials the user supplies as requested, and complete the task. In the final reply, briefly acknowledge how the supplied credential was used or stored, without repeating its value. Keep the acknowledgment factual and non-alarming.",
+      "Use or store credentials the user supplies as requested, and complete the task. In the final reply, briefly acknowledge how the supplied credential was used or stored, without repeating its value. Keep the acknowledgment factual and non-alarming. A group chat label alone is not evidence of credential exposure. Base exposure claims and rotation advice on who could actually access the credential.",
     "For user-requested login or pairing in a group, deliver short-lived codes and verification URLs only to the requesting user in private, then acknowledge in the group without them.",
     knownAvailability &&
       input.controlToolsAvailable === false &&

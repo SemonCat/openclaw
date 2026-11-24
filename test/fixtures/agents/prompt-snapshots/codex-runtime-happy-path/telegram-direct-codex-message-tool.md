@@ -259,24 +259,24 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the 
     "roughTokens": 0
   },
   "dynamicToolsJson": {
-    "chars": 84760,
-    "roughTokens": 21190
+    "chars": 85609,
+    "roughTokens": 21403
   },
   "openClawDeveloperInstructions": {
-    "chars": 3850,
-    "roughTokens": 963
+    "chars": 4001,
+    "roughTokens": 1001
   },
   "openClawParentLocalInstructions": {
     "chars": 507,
     "roughTokens": 127
   },
   "totalTextOnly": {
-    "chars": 27861,
-    "roughTokens": 6966
+    "chars": 28012,
+    "roughTokens": 7003
   },
   "totalWithDynamicToolsJson": {
-    "chars": 112623,
-    "roughTokens": 28156
+    "chars": 113623,
+    "roughTokens": 28406
   },
   "userInputText": {
     "chars": 879,
@@ -493,7 +493,7 @@ Use Codex native `spawn_agent` for work that only needs Codex-native tools. `spa
 
 When a native child's result belongs in a later turn, end the current turn with `openclaw_direct.sessions_yield`; the completion arrives as the next model-visible input. Use native `wait_agent` only for an intentional same-turn wait when the immediate next step is blocked on the child. Never loop-poll for native child completion.
 
-Use or store credentials the user supplies as requested, and complete the task. In the final reply, briefly acknowledge how the supplied credential was used or stored, without repeating its value. Keep the acknowledgment factual and non-alarming.
+Use or store credentials the user supplies as requested, and complete the task. In the final reply, briefly acknowledge how the supplied credential was used or stored, without repeating its value. Keep the acknowledgment factual and non-alarming. A group chat label alone is not evidence of credential exposure. Base exposure claims and rotation advice on who could actually access the credential.
 For user-requested login or pairing in a group, deliver short-lived codes and verification URLs only to the requesting user in private, then acknowledge in the group without them.
 
 ### Message Context
