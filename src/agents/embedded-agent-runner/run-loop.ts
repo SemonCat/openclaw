@@ -14,6 +14,7 @@ import { isStrictAgenticExecutionContractActive } from "../execution-contract.js
 import type { FailoverReason } from "../failover/signal.js";
 import { readCapturedPreparedModelRuntimeCatalog } from "../prepared-model-runtime.capture.js";
 import { resolveToolLoopDetectionConfig } from "../tool-loop-detection-config.js";
+import { createTerminalToolPresentationTracker } from "../tool-terminal-outcome.js";
 import { normalizeUsage } from "../usage.js";
 import { resolveSourceReplyDelivery } from "./delivery-evidence.js";
 import { log } from "./logger.js";
@@ -57,10 +58,7 @@ import {
   requestSettledTurnFinalizationContext,
 } from "./run/settled-turn-finalization.js";
 import { resolveEmbeddedRunAttemptTerminalState } from "./run/terminal-outcome.js";
-import {
-  createTerminalToolPresentationTracker,
-  resolveEmbeddedRunTerminal,
-} from "./run/terminal-resolution.js";
+import { resolveEmbeddedRunTerminal } from "./run/terminal-resolution.js";
 import { createEmbeddedRunTerminalRetryState } from "./run/terminal-retry-state.js";
 import { resolveEmbeddedRunTerminalTimeout } from "./run/terminal-timeout.js";
 import { createAgentTurnTaintState } from "./run/turn-taint-state.js";

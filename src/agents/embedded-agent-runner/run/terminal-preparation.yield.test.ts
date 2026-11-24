@@ -1,9 +1,11 @@
 import { expect, it, vi } from "vitest";
 import { getReplyPayloadMetadata } from "../../../auto-reply/reply-payload.js";
+import { createSubscribedSessionHarness } from "../../embedded-agent-subscribe.e2e-harness.js";
 import {
   buildEmbeddedRunnerAssistant,
   makeEmbeddedRunnerAttempt,
 } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
+import type { EmbeddedRunAttemptWithReceiptEvidence } from "./attempt-result.js";
 import { YIELD_DIAGNOSTIC_TEXT } from "./incomplete-turn-resolution.js";
 import type { EmbeddedRunTerminalState } from "./terminal-outcome.js";
 import { attemptResult, prepareAttempt } from "./terminal-preparation.test-support.js";
@@ -19,6 +21,7 @@ type ToolError = NonNullable<Parameters<typeof makeEmbeddedRunnerAttempt>[0]["la
 async function prepareYield(
   input: {
     yieldDetected?: boolean;
+    attempt?: Partial<EmbeddedRunAttemptWithReceiptEvidence>;
     assistantTexts?: string[];
     codeModeEngaged?: boolean;
     lastToolError?: ToolError;
@@ -46,6 +49,7 @@ async function prepareYield(
     codeModeEngaged: input.codeModeEngaged,
     lastToolError: input.lastToolError ?? { toolName: "exec", error: "Command exited with code 1" },
     toolMetas: [{ toolName: "exec", isError: true }],
+    ...input.attempt,
   });
   const terminal = makeTerminalInput({
     attempt,
@@ -55,6 +59,7 @@ async function prepareYield(
   const prepared = await prepareAttempt({
     runParams: terminal.runParams,
     attempt,
+    currentAttemptCompletedAssistant: attempt.currentAttemptCompletedAssistant,
     model: "mock-1",
     activeErrorContext: { provider: "openai", model: "mock-1" },
     terminalState: terminal.terminalState,
@@ -70,7 +75,7 @@ it.each([
   [[], execError, true, undefined],
   [[], execError, false, undefined],
 ] satisfies [string[], ToolError, boolean, string | undefined][])(
-  "preserves paused payloads %j after %j (continuation=%s)",
+  "suppresses yielded prose %j after %j (continuation=%s)",
   async (assistantTexts, lastToolError, continuation, assistantErrorMessage) => {
     const { attempt, terminal, prepared } = await prepareYield({
       assistantTexts,
@@ -80,9 +85,7 @@ it.each([
     });
     expect(attempt.lastToolError).toBe(lastToolError);
     expect(terminal.terminalState.outcome.status).toBe("ok");
-    expect(prepared.payloadsWithToolMedia?.map((payload) => payload.text) ?? []).toEqual(
-      assistantTexts,
-    );
+    expect(prepared.payloadsWithToolMedia ?? []).toEqual([]);
     expect(prepared.payloadsWithToolMedia?.some((payload) => payload.isError)).not.toBe(true);
     const summary = { unresolvedError: { toolName: lastToolError.toolName } };
     expect(prepared.attemptToolSummary).toMatchObject(summary);
@@ -96,9 +99,7 @@ it.each([
     });
     expect(result.result.meta.error).toBeUndefined();
     expect(result.result.payloads ?? []).toEqual(
-      continuation
-        ? assistantTexts.map((text) => ({ text, replyToTag: false }))
-        : [{ text: YIELD_DIAGNOSTIC_TEXT }],
+      continuation ? [] : [{ text: YIELD_DIAGNOSTIC_TEXT }],
     );
     expect(terminal.sessionPromptState.activateInternalPrompt).not.toHaveBeenCalled();
   },
@@ -213,3 +214,150 @@ it.each([
     );
   },
 );
+
+it.each([false, true])(
+  "does not replay tool-call prose after a textless yield (signed commentary=%s)",
+  async (signedCommentary) => {
+    const onAgentEvent = vi.fn();
+    const { emit, subscription } = createSubscribedSessionHarness({
+      runId: "yield-progress",
+      onAgentEvent,
+      onPartialReply: () => false,
+    });
+    try {
+      for (const [index, text] of [
+        "Inspecting the files.",
+        "Checking the tests.",
+        "Waiting for work.",
+      ].entries()) {
+        const message = buildEmbeddedRunnerAssistant({
+          api: "openai-completions",
+          stopReason: "toolUse",
+          content: [
+            {
+              type: "text",
+              text,
+              ...(signedCommentary
+                ? {
+                    textSignature: JSON.stringify({
+                      v: 1,
+                      id: `progress-${index}`,
+                      phase: "commentary",
+                    }),
+                  }
+                : {}),
+            },
+            { type: "toolCall", id: `call-${index}`, name: "exec", arguments: {} },
+          ],
+        });
+        emit({ type: "message_start", message });
+        emit({ type: "message_end", message });
+      }
+      const yieldMessage = buildEmbeddedRunnerAssistant({
+        api: "openai-completions",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "yield", name: "sessions_yield", arguments: {} }],
+      });
+      emit({ type: "message_start", message: yieldMessage });
+      emit({ type: "message_end", message: yieldMessage });
+      await subscription.waitForPendingEvents();
+      expect(subscription.assistantTexts).toHaveLength(signedCommentary ? 0 : 3);
+      if (signedCommentary) {
+        expect(
+          onAgentEvent.mock.calls
+            .map(([event]) => event)
+            .filter((event) => event.stream === "item" && event.data.kind === "preamble"),
+        ).toEqual(
+          ["Inspecting the files.", "Checking the tests.", "Waiting for work."].map(
+            (progressText) =>
+              expect.objectContaining({
+                stream: "item",
+                data: expect.objectContaining({ kind: "preamble", phase: "end", progressText }),
+              }),
+          ),
+        );
+      }
+      const { terminal, prepared } = await prepareYield({
+        assistantTexts: [...subscription.assistantTexts],
+        attempt: { lastAssistant: yieldMessage, currentAttemptCompletedAssistant: yieldMessage },
+      });
+      expect(prepared.payloadsWithToolMedia ?? []).toEqual([]);
+      const result = await resolveEmbeddedRunTerminal({ ...terminal, prepared });
+      expect(result.action).toBe("complete");
+      if (result.action !== "complete") {
+        throw new Error("Expected a paused terminal result");
+      }
+      expect(result.result.payloads ?? []).toEqual([]);
+      expect(result.result.meta).toMatchObject({ yielded: true, livenessState: "paused" });
+    } finally {
+      subscription.unsubscribe();
+    }
+  },
+);
+
+it("keeps a genuine final answer authoritative over preceding tool-call prose", async () => {
+  const assistant = buildEmbeddedRunnerAssistant({
+    content: [{ type: "text", text: "Actual answer." }],
+  });
+  const { prepared } = await prepareYield({
+    yieldDetected: false,
+    assistantTexts: ["Checking the files.", "Actual answer."],
+    attempt: {
+      lastAssistant: assistant,
+      currentAttemptCompletedAssistant: assistant,
+      lastToolError: undefined,
+    },
+  });
+  expect(prepared.payloadsWithToolMedia).toEqual([
+    expect.objectContaining({ text: "Actual answer." }),
+  ]);
+});
+
+it("preserves earlier input answers while discarding the yielded input's prose", async () => {
+  const assistantTexts = ["Earlier answer.", "Checking the next input."];
+  const { prepared } = await prepareYield({
+    assistantTexts,
+    attempt: {
+      answerSegments: [
+        {
+          textEnd: 1,
+          messageEnd: 0,
+          finalMessageStart: 0,
+          lastAssistant: buildEmbeddedRunnerAssistant({
+            content: [{ type: "text", text: "Earlier answer." }],
+          }),
+        },
+      ],
+    },
+  });
+  expect(prepared.payloadsWithToolMedia).toEqual([
+    expect.objectContaining({ text: "Earlier answer." }),
+  ]);
+  expect(getReplyPayloadMetadata(prepared.payloadsWithToolMedia?.[0] ?? {})).toMatchObject({
+    precedingInputAnswer: true,
+  });
+  expect(assistantTexts).toEqual(["Earlier answer.", "Checking the next input."]);
+});
+
+it("preserves a kept answer's media directives and tool-produced attachments", async () => {
+  const { prepared } = await prepareYield({
+    assistantTexts: ["Checking the files."],
+    attempt: {
+      keptAnswer: {
+        assistant: buildEmbeddedRunnerAssistant({
+          content: [
+            { type: "text", text: "Completed answer.\nMEDIA:https://example.test/answer.png" },
+          ],
+        }),
+        messageIndex: 0,
+      },
+      toolMediaUrls: ["https://example.test/tool.png"],
+    },
+  });
+  expect(prepared.payloadsWithToolMedia).toEqual([
+    expect.objectContaining({
+      text: "Completed answer.",
+      mediaUrls: ["https://example.test/answer.png", "https://example.test/tool.png"],
+    }),
+  ]);
+});

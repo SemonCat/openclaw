@@ -34,6 +34,7 @@ import {
   captureAgentDatabasePreparationJournal,
   recordAgentDatabaseStartupFtsRepair,
 } from "./agent-database-admission.js";
+import { captureAgentDatabaseStartupVerification } from "./agent-database-startup-integrity.js";
 import { captureAgentDeletionCleanupAdmission } from "./agent-deletion-cleanup-admission.js";
 import type { OpenClawAgentDatabaseWorkerLeaseReceipt } from "./openclaw-agent-db-lease.js";
 import {
@@ -83,6 +84,7 @@ export function createAgentDatabaseNativeGeneration(
   creationClaim?: AgentDatabaseFileExecutionOpen["creationClaim"],
   startupPreparation = false,
   initialIdentity?: DatabasePathIdentity,
+  observePreparedIntegrity?: () => void,
 ): AgentDatabaseNativeGeneration {
   const inPreparation = AsyncLocalStorage.snapshot();
   const startupSignal = startupPreparation ? resolveSqliteInspectionSignal() : undefined;
@@ -168,6 +170,9 @@ export function createAgentDatabaseNativeGeneration(
       const assertPreparationJournal = captureAgentDatabasePreparationJournal(agentId, {
         env: context.environment,
       });
+      const assertBackgroundIntegrity = assertPreparationJournal
+        ? captureAgentDatabaseStartupVerification(pathname, context.environment)
+        : undefined;
       const nativeLocations = [
         pathname,
         ...(nativeIdentity ? [nativeIdentity.nativeLocation] : []),
@@ -177,6 +182,7 @@ export function createAgentDatabaseNativeGeneration(
       const assertSourceCurrent = (identity?: AgentDatabaseFileExecutionIdentity) => {
         source.assertCurrent();
         assertCurrent();
+        assertBackgroundIntegrity?.();
         // The reference checks its captured constraints; this owner checks the path last.
         assertCallerCurrent?.(identity);
       };
@@ -360,6 +366,8 @@ export function createAgentDatabaseNativeGeneration(
         attachment: {
           kind: "agent-execution",
           startupJournal: assertPreparationJournal !== undefined,
+          // Startup repair without a background verifier retains foreground verification.
+          startupIntegrityRequired: Boolean(assertPreparationJournal && !assertBackgroundIntegrity),
           ...(startupCancellation ? { startupCancellation } : {}),
           ...(cleanup ? { deletion: cleanup.guard } : {}),
         },
@@ -524,6 +532,7 @@ export function createAgentDatabaseNativeGeneration(
           assertCurrent();
           // An eager opener has already settled registration and its topology publication.
           preparationPublished ||= nativeIdentity !== undefined;
+          observePreparedIntegrity?.();
           return store;
         } catch (error) {
           try {
@@ -640,6 +649,7 @@ export function createAgentDatabaseNativeGeneration(
           source.assertCurrent();
         });
         preparationPublished = true;
+        observePreparedIntegrity?.();
       }
       preparedStore = store;
     } finally {

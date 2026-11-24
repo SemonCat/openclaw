@@ -99,11 +99,7 @@ export async function prepareAndDispatchEmbeddedRunAttempt(
   const prompt =
     sessionPromptState.activePrompt.override ??
     resolveEmbeddedAttemptBasePrompt({ provider, prompt: params.prompt });
-  const resolvedAttemptApiKey = resolveAttemptDispatchApiKey({
-    apiKeyInfo: runtime.apiKeyInfo,
-    runtimeAuthState: runtime.runtimeAuthState,
-    pluginHarnessOwnsTransport: runtime.pluginHarnessOwnsTransport,
-  });
+  const resolvedAttemptApiKey = resolveAttemptDispatchApiKey(runtime);
   const attemptFastMode = resolveAttemptFastModeParam();
   const selectedPromptTarget = { ...sessionPromptState.sessionTarget };
   const resolvedSessionTarget = await resolveAttemptDispatchSessionTarget({
@@ -638,6 +634,8 @@ export async function prepareAndDispatchEmbeddedRunAttempt(
     // The host loop settles all completed counts, including default/SDK runs.
     compactionCountOwner: "caller",
     onContextAccountingEvent: params.onContextAccountingEvent,
+    canRecoverExecCompletionDelivery: params.canRecoverExecCompletionDelivery,
+    execCompletionDeliveryRecovery: params.execCompletionDeliveryRecovery,
     onCompactionRequestBudget: params.onCompactionRequestBudget,
     ...(params.systemAgentTool ? { systemAgentTool: params.systemAgentTool } : {}),
     cleanupBundleMcpOnRunEnd: params.cleanupBundleMcpOnRunEnd,

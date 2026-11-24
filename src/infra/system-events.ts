@@ -9,7 +9,6 @@ import {
 } from "@openclaw/normalization-core/string-coerce";
 import type { SessionEntryCreationOperation } from "../config/sessions/session-accessor.sqlite-entry-cache.types.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import { channelRouteDedupeKey } from "../plugin-sdk/channel-route.js";
 import { parseAgentSessionKey } from "../routing/session-key.js";
 import { resolveGlobalMap, resolveGlobalSingleton } from "../shared/global-singleton.js";
 import {
@@ -30,6 +29,11 @@ import {
   registerSystemEventStoreOwner,
   recordSystemEventStoreReplaced,
 } from "./system-event-ownership.js";
+import {
+  cloneSystemEvent,
+  areDeliveryContextsEqual,
+  matchesConsumedSystemEvent,
+} from "./system-event-selection.js";
 
 export type SystemEvent = {
   /**
@@ -66,6 +70,7 @@ export class SystemEventQueueFullError extends Error {
 type SessionQueue = {
   queue: SystemEvent[];
   lastContextKey: string | null;
+  capacityWaiters: Set<(available: boolean) => void>;
 };
 
 const SYSTEM_EVENT_QUEUES_KEY = Symbol.for("openclaw.systemEvents.queues");
@@ -109,6 +114,7 @@ const turnOwners = resolveGlobalSingleton(
       entry.queue = entry.queue.filter((event) => !owners.has(event));
       resetQueueState(key, entry);
       retireSystemEvents(removed);
+      retireSystemEventCapacityWaiters(key, entry);
     }
   },
 );
@@ -124,7 +130,11 @@ function retireSystemEvents(events: readonly SystemEvent[]): void {
 }
 
 function clearSystemEventQueues(value: Map<string, SessionQueue>) {
-  const removed = [...value.values()].flatMap((entry) => entry.queue.splice(0));
+  const entries = [...value.entries()];
+  const removed = entries.flatMap(([, entry]) => entry.queue.splice(0));
+  for (const [key, entry] of entries) {
+    retireSystemEventCapacityWaiters(key, entry);
+  }
   value.clear();
   retireSystemEvents(removed);
 }
@@ -148,6 +158,7 @@ registerSystemEventStoreOwner(SYSTEM_EVENT_QUEUES_KEY, () => {
     entry.queue = retained;
     resetQueueState(key, entry);
     retireSystemEvents(removed);
+    retireSystemEventCapacityWaiters(key, entry);
     recordSystemEventStoreReplaced();
   }
 });
@@ -187,16 +198,10 @@ function getSessionQueue(sessionKey: string): SessionQueue | undefined {
       entry.queue = entry.queue.filter((event) => !cancelled.includes(event));
       resetQueueState(key, entry);
       retireSystemEvents(cancelled);
+      notifySystemEventCapacityWaiters(key, entry);
     }
   }
   return queues.get(key);
-}
-
-function cloneSystemEvent(event: SystemEvent): SystemEvent {
-  return {
-    ...event,
-    ...(event.deliveryContext ? { deliveryContext: { ...event.deliveryContext } } : {}),
-  };
 }
 
 export function isSystemEventContextChanged(
@@ -248,7 +253,7 @@ function enqueueOwnedSystemEventEntry(
   }
   let entry = getSessionQueue(key);
   if (!entry) {
-    entry = { queue: [], lastContextKey: null };
+    entry = { queue: [], lastContextKey: null, capacityWaiters: new Set() };
     queues.set(key, entry);
   }
   const cleaned = text.trim();
@@ -309,7 +314,55 @@ function enqueueOwnedSystemEventEntry(
   entry.queue.push(event);
   // Install the replacement before cancellation callbacks can enqueue more work.
   retireSystemEvents(replaced);
+  notifySystemEventCapacityWaiters(key, entry);
   return event;
+}
+
+/**
+ * Subscribe only while the queue is full. The caller handles a null result by retrying
+ * immediately, covering capacity released before subscription without timers or polling.
+ */
+export function subscribeSystemEventQueueCapacity(
+  sessionKey: string,
+  listener: (available: boolean) => void,
+): (() => void) | null {
+  const key = requireSessionKey(sessionKey);
+  const entry = queues.get(key);
+  if (!entry || entry.queue.length < MAX_EVENTS) {
+    return null;
+  }
+  entry.capacityWaiters.add(listener);
+  return () => {
+    entry.capacityWaiters.delete(listener);
+    deleteEmptySessionQueue(key, entry);
+  };
+}
+
+function notifySystemEventCapacityWaiters(key: string, entry: SessionQueue): void {
+  while (entry.capacityWaiters.size > 0 && (queues.get(key)?.queue.length ?? 0) < MAX_EVENTS) {
+    const waiter = entry.capacityWaiters.values().next().value;
+    if (!waiter) {
+      return;
+    }
+    entry.capacityWaiters.delete(waiter);
+    waiter(true);
+  }
+  deleteEmptySessionQueue(key, entry);
+}
+
+function retireSystemEventCapacityWaiters(key: string, entry: SessionQueue): void {
+  const waiters = [...entry.capacityWaiters];
+  entry.capacityWaiters.clear();
+  for (const waiter of waiters) {
+    waiter(false);
+  }
+  deleteEmptySessionQueue(key, entry);
+}
+
+function deleteEmptySessionQueue(key: string, entry: SessionQueue): void {
+  if (entry.queue.length === 0 && entry.capacityWaiters.size === 0 && queues.get(key) === entry) {
+    queues.delete(key);
+  }
 }
 
 export function enqueueSystemEvent(text: string, options: SystemEventOptions) {
@@ -594,38 +647,20 @@ function drainSystemEventsWith<T>(sessionKey: string, project: (event: SystemEve
   }
   const removed = entry.queue.splice(0);
   entry.lastContextKey = null;
-  queues.delete(key);
+  if (entry.capacityWaiters.size === 0) {
+    queues.delete(key);
+  }
   retireSystemEvents(removed);
+  notifySystemEventCapacityWaiters(key, entry);
   return removed.map(project);
-}
-
-function areDeliveryContextsEqual(left?: DeliveryContext, right?: DeliveryContext): boolean {
-  if (!left && !right) {
-    return true;
-  }
-  if (!left || !right) {
-    return false;
-  }
-  return channelRouteDedupeKey(left) === channelRouteDedupeKey(right);
-}
-
-function matchesConsumedSystemEvent(queued: SystemEvent, consumed: SystemEvent): boolean {
-  if (consumed.id !== undefined) {
-    // Queue-owned IDs govern modern consumption; only legacy ID-less snapshots use structure.
-    return queued.id === consumed.id;
-  }
-  return (
-    queued.text === consumed.text &&
-    queued.ts === consumed.ts &&
-    (queued.contextKey ?? null) === (consumed.contextKey ?? null) &&
-    areDeliveryContextsEqual(queued.deliveryContext, consumed.deliveryContext)
-  );
 }
 
 function resetQueueState(key: string, entry: SessionQueue) {
   if (entry.queue.length === 0) {
     entry.lastContextKey = null;
-    queues.delete(key);
+    if (entry.capacityWaiters.size === 0) {
+      queues.delete(key);
+    }
     return;
   }
   entry.lastContextKey =
@@ -684,6 +719,7 @@ function consumeSelectedSystemEventEntriesCore(
   }
   resetQueueState(key, entry);
   retireSystemEvents(retired);
+  notifySystemEventCapacityWaiters(key, entry);
   return selected;
 }
 

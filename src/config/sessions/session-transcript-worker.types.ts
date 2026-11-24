@@ -4,10 +4,12 @@ import type { BoardReadOperations } from "../../boards/sqlite-board-operations.j
 import type { PreparedSessionHistoryReadTarget } from "../../gateway/session-history-read.types.js";
 import type { SessionPreviewItem, SessionTitleFields } from "../../gateway/session-utils.types.js";
 import type { SessionMemoryTranscript } from "../../hooks/bundled/session-memory/capture.types.js";
+import type { DatabasePathIdentity } from "../../infra/sqlite-worker-identity.js";
 import type { WorkerTaskResponse } from "../../infra/worker-task-pool.types.js";
 import type { UserTurnTranscriptAdmissionReceipt } from "../../sessions/user-turn-transcript.types.js";
 import type { SkillCommandSpec } from "../../skills/types.js";
 import type { AgentCreationClaimWitness } from "../../state/agent-creation-claim.js";
+import type { OpenClawAgentDatabaseOptions } from "../../state/openclaw-agent-db-contract.js";
 import type { OpenClawAgentDatabaseReadValidation } from "../../state/openclaw-agent-db-validation-cache.js";
 import type { VoiceSessionMatch } from "../../talk/client-voice-session-store.js";
 import type {
@@ -119,6 +121,7 @@ import type {
   SessionStoreProjectionWorkerInput,
   SessionStoreProjectionWorkerResult,
 } from "./session-store-projection.types.js";
+import type { SessionStoreReadCandidate } from "./session-store-read-candidates.js";
 import type {
   SessionStoreTargetPreparationRequest,
   SessionStoreTargetInventoryRequest,
@@ -145,6 +148,7 @@ import type {
   SessionTranscriptInventoryReaders,
 } from "./session-transcript-inventory.types.js";
 import type { SessionTranscriptProjectionReceipt } from "./session-transcript-projection-facts.types.js";
+import type { SessionDatabaseWorkerLane } from "./session-transcript-read-pools.js";
 import type { SessionTranscriptSearchResult } from "./session-transcript-search.types.js";
 import type { SessionTranscriptWorkerReadError } from "./session-transcript-worker-error.types.js";
 import type {
@@ -643,3 +647,31 @@ export type SessionHistoryWorkerRequestRunner = <
 
 /** Admission options stay in the host and do not enter the worker payload. */
 export type SessionHistoryWorkerRequestOptions = { timeoutMs?: number; pointRead?: true };
+
+export type SessionDatabaseCleanup = { run: () => Promise<void> };
+
+/** Physical path for work; callers' lexical paths select the same owner for cleanup. */
+export type SessionHistoryDatabaseTarget = OpenClawAgentDatabaseOptions & {
+  requestedPaths?: readonly string[];
+  readIdentity?: DatabasePathIdentity;
+  readSourcePath?: string;
+  /** Capture a cold physical source after admission and before the row request. */
+  prepareRead?: () => void;
+};
+
+export type HistoryDatabaseResource = {
+  database: { agentId: string; path: string };
+  pending: number;
+  revoked: boolean;
+  nativeLanes: Set<SessionDatabaseWorkerLane>;
+  hostEffects: Set<Promise<unknown>>;
+  cleanups: Set<SessionDatabaseCleanup>;
+  aborters: Set<() => void>;
+  closing?: Promise<void>;
+  unregister: () => void;
+  observeMaintenance: () => void;
+  retainAlias: (alias: string) => void;
+  retainCandidate: (candidate: SessionStoreReadCandidate) => void;
+  matchesPath: (pathname: string) => boolean;
+  retire: () => Promise<void>;
+};

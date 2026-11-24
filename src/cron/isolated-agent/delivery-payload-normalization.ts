@@ -117,7 +117,9 @@ export function appendCronRunInspectionLink(
   const link =
     channel === "telegram" || channel === "discord"
       ? `[Inspect run](${inspectionUrl.replace(/[()]/g, (char) => (char === "(" ? "%28" : "%29"))})`
-      : `Inspect: ${inspectionUrl}`;
+      : channel === "mattermost" && !/[<>\s]/.test(inspectionUrl)
+        ? `[查看執行紀錄](<${inspectionUrl}>)`
+        : `Inspect: ${inspectionUrl}`;
   const linked = copyReplyPayloadMetadata(payload, {
     ...payload,
     text: `${payload.text}\n${link}`,

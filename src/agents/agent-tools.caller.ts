@@ -16,6 +16,7 @@ import {
   normalizeToolPolicyName,
 } from "./tool-policy.js";
 import {
+  composeReceiptAuthority,
   getGatewayToolCallerIdentity,
   wrapToolWithGatewayCallerIdentity,
 } from "./tools/gateway-caller-context.js";
@@ -29,6 +30,7 @@ export function createCodingToolsGatewayCaller(params: {
   capabilityProfile: ResolvedConversationCapabilityProfile;
   tools?: readonly AnyAgentTool[];
   sessionEventSourcePolicy?: SessionEventSourcePolicy;
+  sourceReplyDeliveryAllowed?: () => boolean;
 }) {
   const { options, agentId, sessionKey, capabilityProfile } = params;
   // Dispatch controls and their targets share the same admitted ownership snapshot.
@@ -75,7 +77,9 @@ export function createCodingToolsGatewayCaller(params: {
             ? { sessionEventDelivery: false as const }
             : {}),
           // The existing source fence rechecks this after tool preparation and at final I/O.
-          receiptAuthority: settleBatch?.isCurrent,
+          receiptAuthority: params.sourceReplyDeliveryAllowed
+            ? composeReceiptAuthority(settleBatch?.isCurrent, params.sourceReplyDeliveryAllowed)
+            : settleBatch?.isCurrent,
           receiptAdmissions: settleBatch?.receiptAdmission
             ? [settleBatch.receiptAdmission]
             : undefined,

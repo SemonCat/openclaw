@@ -1,4 +1,6 @@
 import type { AgentDatabaseAdmissionRefusal } from "./agent-database-admission.js";
+import type { AgentDatabaseStartupVerifier } from "./agent-database-startup-integrity.js";
+import type { AgentSchemaInspection } from "./openclaw-agent-schema-inspection.js";
 import type { OpenClawDatabaseSchemaPreflight } from "./openclaw-database-preflight.types.js";
 
 export type PendingAgentDatabaseInspection = {
@@ -22,6 +24,7 @@ export type AgentDatabaseStartupActivation = {
   ) => Promise<void | { maintain: () => Promise<void> }>;
   /** The publisher owns withdrawal if admission later fails. */
   publishAgent: (input: AgentDatabaseStartupPreparationInput) => Promise<void | (() => void)>;
+  verifyIntegrity?: AgentDatabaseStartupVerifier;
   captureReadAdmission?: (input: AgentDatabaseStartupPreparationInput) => () => void;
 };
 export type AgentDatabaseStartupPreparationPhase =
@@ -44,4 +47,14 @@ export type PendingAgentDatabaseRecovery = {
   phase: AgentDatabaseStartupPreparationPhase;
   phaseStartedAt: number;
   phaseDurationsMs: Partial<Record<AgentDatabaseStartupPreparationPhase, number>>;
+};
+
+export type PreparedSchemaHeader = Pick<
+  AgentSchemaInspection,
+  "version" | "writerAppVersion" | "agentSchemaMeta"
+>;
+export type PreparedSchemaHeaders = {
+  statePath: string;
+  headers: Map<string, PreparedSchemaHeader>;
+  state?: { identity: string; schemaAdmissionId: string };
 };

@@ -1,6 +1,7 @@
 import { AsyncResource } from "node:async_hooks";
 import { ChildProcess, fork } from "node:child_process";
 import fs from "node:fs";
+import { constants, getPriority } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
@@ -96,6 +97,33 @@ function expectElapsed(value: unknown) {
 
 describe("SQLite integrity child", () => {
   afterEach(() => vi.restoreAllMocks());
+  it("runs background verification at low process priority", async () => {
+    const { source } = fixture("background", "CREATE TABLE records(value INTEGER)");
+    using database = openNodeSqliteDatabase(source);
+    database.exec("BEGIN EXCLUSIVE");
+    const priorities: number[] = [];
+    vi.mocked(fork).mockImplementationOnce((...args) => {
+      const child = nativeFork(...args);
+      child.on("message", (message) => {
+        if ((message as { phase?: string }).phase === "opening") {
+          priorities.push(getPriority(expectDefined(child.pid, "integrity child PID")));
+          database.exec("COMMIT");
+        }
+      });
+      return child;
+    });
+    await assertSqliteIntegrityInWorker(
+      source,
+      5_000,
+      new AbortController().signal,
+      undefined,
+      undefined,
+      undefined,
+      { priority: "background" },
+    );
+    expect(priorities).toEqual([constants.priority.PRIORITY_LOW]);
+  });
+
   it("does not publish a quick worker result as full integrity verification", async () => {
     const source = path.join(tempDirs.make("openclaw-integrity-receipt-"), "source.sqlite");
     using database = openNodeSqliteDatabase(source);

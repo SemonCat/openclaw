@@ -67,12 +67,10 @@ import type {
 import { agentEngineInput, openAgentEngineStore } from "./openclaw-agent-db-engine.js";
 import {
   assertOpenClawAgentDatabaseIdentity,
+  isOpenClawAgentDatabasePathCurrent,
   registerOpenClawAgentDatabaseIdentity,
 } from "./openclaw-agent-db-identity.js";
-import {
-  agentDatabaseAdmissionProvenanceRefusal,
-  readAgentDatabaseLeaseProvenance,
-} from "./openclaw-agent-db-lease-provenance.js";
+import { readAgentDatabaseLeaseProvenance } from "./openclaw-agent-db-lease-provenance.js";
 import {
   hasAgentDatabaseMaintenanceAuthority,
   assertOpenClawAgentDatabaseLease,
@@ -193,6 +191,9 @@ function* openOpenClawAgentDatabaseSteps(
     ? undefined
     : (repairAdmission?.integrityCheck ??
       getOpenClawDatabaseMaintenanceScope()?.sqliteIntegrityCheck);
+  const repairIntegrityRequired =
+    integrityCheck === "full" ||
+    (integrityCheck !== undefined && Boolean(repairAdmission?.integrityTables?.length));
   if (engineInput) {
     assertEngineStoreExecutionAllowed();
   }
@@ -226,6 +227,32 @@ function* openOpenClawAgentDatabaseSteps(
     }
     if (pending?.workerPrepared) {
       adoptOpenClawAgentDatabaseSchema(opened, true, true);
+    }
+    if (repairIntegrityRequired && !isPostgresSqlConnection(opened.db)) {
+      // A cached runtime handle cannot replace a repair callback's declared coverage.
+      try {
+        yield* agentDatabaseIntegrityBeforeMutationSteps(opened.db, agentId, pathname, {
+          integrityCheck: integrityCheck ?? "quick",
+          integrityTables: repairAdmission?.integrityTables,
+        });
+        assertCurrent(opened);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          isTerminalSqliteIntegrityError(error) &&
+          cache.databases.get(pathname) === opened &&
+          isOpenClawAgentDatabasePathCurrent(opened)
+        ) {
+          // A failed close retains this exact handle for disposal, never writable reuse.
+          cache.failures.set(pathname, error);
+          try {
+            recordOpenClawAgentDatabaseOpenFailure(pathname, error);
+          } catch {
+            // The latch and disposal owner retain custody; preserve the corruption verdict.
+          }
+        }
+        throw error;
+      }
     }
     return opened;
   }
@@ -270,35 +297,14 @@ function* openOpenClawAgentDatabaseSteps(
   }
   let reuseIntegrity = false;
   let liveOwnerProvenance: string | undefined;
-  let integrityRevoked = false;
-  let processDeath = false;
   const diagnostics: SqliteIntegrityDiagnostics = {};
   const validation = pending?.validation ?? preparedLease?.validation;
-  const previouslyRevoked =
-    preparedLease?.integrityRevoked === true ||
-    pending?.integrityRevoked === true ||
-    hasRevokedOpenClawAgentDatabaseValidation(pathname, validation);
-  const claimProvenance = preparedLease
-    ? preparedLease.provenance
-    : readAgentDatabaseLeaseProvenance(pathname);
   const captureVerification: OpenClawAgentIntegrityVerificationReceiver = (
     runtimeIntegrityAllowed,
-    invalidated,
-    because,
     admittedFileProvenance,
   ) => {
     reuseIntegrity = runtimeIntegrityAllowed;
     liveOwnerProvenance = admittedFileProvenance;
-    processDeath =
-      invalidated && runtimeIntegrityAllowed && !previouslyRevoked && because === undefined;
-    // A host refusal may have no positive validation receipt to transfer.
-    integrityRevoked =
-      invalidated || preparedLease?.integrityRevoked === true || pending?.integrityRevoked === true;
-    diagnostics.because = invalidated ? because : undefined;
-    if (invalidated && validation) {
-      // Stale-peer cleanup precedes adoption of proof already transferred by the host.
-      Atomics.store(new Int32Array(validation.valid), 0, 0);
-    }
   };
   const releaseOptions = { env: leaseEnvironment, initializationAgentPaths: [pathname] };
   assertCurrent();
@@ -373,9 +379,7 @@ function* openOpenClawAgentDatabaseSteps(
     let isValidatedReopen = Boolean(getOpenClawAgentDatabaseValidation(validationDatabase));
     // Lease history governs first admission; it cannot expire this process's checked file.
     const reuseAdmittedIntegrity =
-      isValidatedReopen ||
-      reuseIntegrity ||
-      (pending?.workerPrepared === true && !integrityRevoked);
+      reuseIntegrity || (pending?.workerPrepared === true && pending.integrityRevoked !== true);
     let reusedSchema = false;
     let walMaintenance: SqliteWalMaintenance;
     try {
@@ -429,59 +433,40 @@ function* openOpenClawAgentDatabaseSteps(
           );
         }
         // The host grant can revoke transferred proof; decide reuse after it returns.
-        diagnostics.integrityGateReason = integrityRevoked
-          ? processDeath &&
-            claimProvenance !== null &&
-            readAgentDatabaseLeaseProvenance(pathname) === claimProvenance
-            ? "process-death"
-            : "stale-lease-full"
-          : hasRevokedOpenClawAgentDatabaseValidation(pathname, validation)
+        diagnostics.integrityGateReason =
+          preparedLease?.integrityRevoked === true ||
+          pending?.integrityRevoked === true ||
+          hasRevokedOpenClawAgentDatabaseValidation(pathname, validation)
             ? "revoked"
             : reuseIntegrity
               ? (readSqliteDatabaseCleanCloseRefusal(db) ?? "no-proof")
               : "lease-class";
-        diagnostics.because ??=
-          diagnostics.integrityGateReason === "stale-lease-full"
-            ? agentDatabaseAdmissionProvenanceRefusal(preparedLease?.provenance, pathname)
-            : undefined;
         let verification: { verifiedAt: number } | undefined;
-        if (
-          diagnostics.integrityGateReason === "revoked" ||
-          diagnostics.integrityGateReason === "process-death" ||
-          diagnostics.integrityGateReason === "stale-lease-full"
-        ) {
+        if (diagnostics.integrityGateReason === "revoked") {
           isValidatedReopen = false;
           reusedSchema = false;
         } else if (reuseIntegrity) {
           // Path admission can precede replacement detection; borrow only this native file's proof.
           verification = readSqliteDatabaseIntegrityVerification(db);
         }
-        if (
-          integrityCheck !== "quick" &&
-          (integrityCheck === "full" ||
-            !["process-death", "lease-class", "no-proof"].includes(diagnostics.integrityGateReason))
-        ) {
-          // A missing seal alone is not corruption evidence; known refusals must survive death.
-          recordOpenClawAgentDatabaseAdmission(
-            leaseId,
-            { agentId, path: pathname, env: leaseEnvironment },
-            "full-required",
-          );
-        }
         const requiresCurrentVersionConvergence = yield* agentDatabaseIntegrityBeforeMutationSteps(
           db,
           agentId,
           pathname,
-          diagnostics,
-          verification,
-          (isValidatedReopen && reuseAdmittedIntegrity) ||
-            (diagnostics.integrityGateReason === "lease-class" &&
-              liveOwnerProvenance !== undefined &&
-              // Re-read after the native open: the claim's file must be the one this handle opened.
-              readAgentDatabaseLeaseProvenance(pathname) === liveOwnerProvenance),
-          reusedSchema,
-          integrityCheck,
-          repairAdmission?.integrityTables ?? [],
+          {
+            runtimeAdmission: !preparedLease?.startupIntegrityRequired && !repairIntegrityRequired,
+            diagnostics,
+            verification,
+            reuseRuntimeIntegrity:
+              (isValidatedReopen && reuseAdmittedIntegrity) ||
+              (diagnostics.integrityGateReason === "lease-class" &&
+                liveOwnerProvenance !== undefined &&
+                // Re-read after the native open: the claim's file must be the one this handle opened.
+                readAgentDatabaseLeaseProvenance(pathname) === liveOwnerProvenance),
+            admittedSchema: reusedSchema,
+            integrityCheck,
+            integrityTables: repairAdmission?.integrityTables ?? [],
+          },
         );
         assertCurrent(validationDatabase);
         if (!diagnostics.integrityGateOutcome || diagnostics.integrityGateOutcome === "cached") {

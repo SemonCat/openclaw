@@ -490,13 +490,17 @@ it.each(["running", "stopped"] as const)(
             migrateAgent: async ({ assertCurrent }) => assertCurrent(),
             publishAgent: async ({ assertCurrent }) => assertCurrent(),
           });
-          const prepared = admission.waitForAgentPreparation(target.agentId, { forWrite: true });
+          const prepared = admission.waitForAgentPreparation(target.agentId);
           expect(prepared).toBeDefined();
           await resumeMarkedSessions({
             context: createContext([], () => ({})),
             signal: recovery.signal,
             log: { warn },
           });
+          // A foreground retry deadline must not retire the background recovery observer.
+          await expect(
+            admission.waitForAgentPreparation(target.agentId, { forWrite: true }),
+          ).rejects.toThrow("Agent database verification and preparation in progress");
           if (mode === "stopped") {
             recovery.abort(new Error("Gateway stopped before database preparation completed"));
           }

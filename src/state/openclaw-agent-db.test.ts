@@ -584,51 +584,6 @@ afterEach(() => {
   closeStateDb();
 });
 
-it.each([
-  { admission: "sync", integrityCheck: "quick" },
-  { admission: "async", integrityCheck: "quick" },
-  { admission: "sync", integrityCheck: "full" },
-  { admission: "async", integrityCheck: "full" },
-] as const)(
-  "inherits maintenance integrity coverage for $admission admission ($integrityCheck)",
-  async ({ admission, integrityCheck }) => {
-    const { stateDir, env } = createState();
-    materializeSharedStateDatabase(env);
-    const dbPath = materializeCurrentWorkerAgentDatabase(stateDir);
-    createCacheExpiryIndexPhysicalDrift(dbPath);
-    const options = { agentId: "worker-1", env, path: dbPath };
-    const maintenance = createMaintenanceScope({
-      schemaMaintenance: true,
-      sqliteIntegrityCheck: integrityCheck,
-      assertOwnerCurrent: () => {},
-      assertDatabaseAccess: () => {},
-    });
-    const child = maintenance.run(() => createMaintenanceScope());
-    try {
-      const opened = child.run(async () => {
-        const readValue = (database: ReturnType<typeof openAgentDb>) =>
-          queryOne(database.db, "SELECT value_json FROM cache_entries WHERE key = 'key-a'")
-            ?.value_json;
-        return admission === "async"
-          ? await withAgentDb(options, readValue)
-          : readValue(openAgentDb(options));
-      });
-      if (integrityCheck === "full") {
-        await expect(opened).rejects.toThrow(/integrity_check.*idx_agent_cache_expiry/su);
-      } else {
-        await expect(opened).resolves.toBe("{}");
-      }
-    } finally {
-      await child.close();
-      await maintenance.close();
-    }
-    if (integrityCheck === "quick") {
-      // Leaving Doctor must not promote its QUICK admission to runtime FULL proof.
-      expect(() => openAgentDb(options)).toThrow(/integrity_check.*idx_agent_cache_expiry/su);
-    }
-  },
-);
-
 it("uses the canonical state schema for deletion journal reads and updates", () => {
   const { stateDir, env } = createState();
   materializeSharedStateDatabase(env);
@@ -1627,7 +1582,7 @@ it("keeps creation-claimed handles private and closes them when the claim settle
   revokeAdmissions(dbPath);
   {
     using editor = nodeSqlite.openNodeSqliteDatabase(dbPath);
-    editor.exec("DROP INDEX idx_agent_cache_expiry");
+    editor.exec("DROP INDEX idx_agent_conversations_identity");
   }
   const checked = createDeferred();
   const resume = createDeferred();
@@ -1685,7 +1640,10 @@ it("keeps creation-claimed handles private and closes them when the claim settle
   {
     using reader = nodeSqlite.openNodeSqliteDatabase(dbPath, { readOnly: true });
     expect(
-      queryOne(reader, "SELECT name FROM sqlite_schema WHERE name='idx_agent_cache_expiry'"),
+      queryOne(
+        reader,
+        "SELECT name FROM sqlite_schema WHERE name='idx_agent_conversations_identity'",
+      ),
     ).toBeUndefined();
   }
   expect(operationCalled).toBe(false);
@@ -2344,18 +2302,8 @@ it.each([
       );
       writer.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
       const startedAt = performance.now();
-      let failure: unknown;
-      try {
-        openAgentDb(options);
-      } catch (error) {
-        failure = error;
-      }
+      expect(() => openAgentDb(options)).toThrow(expectedError);
       const elapsedMs = performance.now() - startedAt;
-      expect(failure).toBeInstanceOf(Error);
-      if (!(failure instanceof Error)) {
-        throw new Error("validated owner replacement reopen unexpectedly succeeded");
-      }
-      expect(failure.message).toMatch(expectedError);
       expect(elapsedMs).toBeLessThan(1_000);
     } finally {
       writer.exec("ROLLBACK;");
@@ -2381,9 +2329,14 @@ it.each([
     replaceDatabase(dbPath);
     nowSpy.mockReturnValue(2_000);
     try {
-      expect(() => openAgentDb(options)).toThrow(
-        /integrity_check failed.*idx_agent_cache_expiry.*openclaw doctor --fix/,
-      );
+      const verification = createMaintenanceScope({ sqliteIntegrityCheck: "full" });
+      try {
+        expect(() => verification.run(() => openAgentDb(options))).toThrow(
+          /integrity_check failed.*idx_agent_cache_expiry.*openclaw doctor --fix/,
+        );
+      } finally {
+        await verification.close();
+      }
       const repair = await migrateLegacyMediaPersistence({
         env,
         configuredAgentDatabaseTargets: [{ agentId: "worker-1", path: dbPath }],

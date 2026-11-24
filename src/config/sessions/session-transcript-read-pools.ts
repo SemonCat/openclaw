@@ -101,6 +101,7 @@ export type SessionDatabaseWorkerLane = {
   pending: number;
   idleTimer?: NodeJS.Timeout;
   idleSince?: number;
+  idleCleanupListener?: Disposable;
   rotation?: Promise<void>;
 };
 

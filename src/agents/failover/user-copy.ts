@@ -115,7 +115,7 @@ function extractProviderRateLimitMessage(raw: string): string | undefined {
   ) {
     return undefined;
   }
-  return `⚠️ ${trimmed}`;
+  return `⚠️ ${trimmed.replace(/^(?:⚠️\s*)+/u, "")}`;
 }
 
 function renderProviderPromptSizeLimitCopy(raw: string): string | undefined {

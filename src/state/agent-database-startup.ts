@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { GATEWAY_STARTUP_ADMISSION_WAIT_MS } from "../../packages/gateway-protocol/src/startup-unavailable.js";
 import { raceWithTimeout } from "../../packages/retry/src/index.js";
 import { cloneEnvWithPlatformSemantics } from "../config/config-env-vars.js";
 import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
@@ -39,9 +38,15 @@ import {
   type AgentDatabaseAdmissionRefusal,
 } from "./agent-database-admission.js";
 import { withAgentDatabasePreparationContext } from "./agent-database-preparation-context.js";
+import {
+  createAgentDatabaseRuntimeIntegrityObserver,
+  prepareAgentDatabaseStartupVerification,
+} from "./agent-database-startup-integrity.js";
 import { matchesInspectionPath, recoveryTiming } from "./agent-database-startup.helpers.js";
 import type {
   PendingAgentDatabaseInspection as PendingInspection,
+  PreparedSchemaHeader,
+  PreparedSchemaHeaders,
   AgentDatabaseStartupActivation as Activation,
   AgentDatabaseStartupPreparationPhase as PreparationPhase,
   PendingAgentDatabaseRecovery as PendingRecovery,
@@ -53,22 +58,11 @@ import {
   OPENCLAW_AGENT_SCHEMA_VERSION,
 } from "./openclaw-agent-db-contract.js";
 import { createOpenClawAgentDatabasePathMatcher } from "./openclaw-agent-db.paths.js";
-import type { AgentSchemaInspection } from "./openclaw-agent-schema-inspection.js";
 import type { OpenClawDatabaseSchemaPreflight } from "./openclaw-database-preflight.types.js";
 import { resolveOpenClawStateSqlitePath } from "./openclaw-state-db.paths.js";
 
 const PREPARATION_PROGRESS_INTERVAL_MS = 60_000;
 const STARTUP_PUBLICATION_ATTEMPTS = 4;
-
-type PreparedSchemaHeader = Pick<
-  AgentSchemaInspection,
-  "version" | "writerAppVersion" | "agentSchemaMeta"
->;
-type PreparedSchemaHeaders = {
-  statePath: string;
-  headers: Map<string, PreparedSchemaHeader>;
-  state?: { identity: string; schemaAdmissionId: string };
-};
 
 const log = createSubsystemLogger("state/agent-admission");
 const startupAdmission = new AsyncLocalStorage<AgentDatabaseStartupAdmission>();
@@ -97,6 +91,13 @@ class AgentDatabaseStartupAdmission {
   private progressTimer?: ReturnType<typeof setInterval>;
   private readonly opening = createPermitPool(AGENT_DATABASE_PREFLIGHT_CONCURRENCY);
   private readonly migrating = createPermitPool(AGENT_DATABASE_PREPARATION_CONCURRENCY);
+  private readonly verifying = createPermitPool(2);
+  readonly observePreparedIntegrity = createAgentDatabaseRuntimeIntegrityObserver(
+    this.signal,
+    this.activation.promise,
+    this.verifying,
+    (work) => this.track(work),
+  );
   // Readiness releases the whole fleet; leave room for other shared-state readers.
   private readonly journalReads = createPermitPool(8);
   private preparedSchemaHeaders?: PreparedSchemaHeaders;
@@ -139,8 +140,8 @@ class AgentDatabaseStartupAdmission {
       headers: new Map(),
     };
     this.preparedSchemaHeaders = prepared;
-    return (pathname: string) => {
-      return ({ version, writerAppVersion, agentSchemaMeta }: PreparedSchemaHeader) => {
+    return (pathname: string) =>
+      ({ version, writerAppVersion, agentSchemaMeta }: PreparedSchemaHeader) => {
         if (
           !this.stopped &&
           this.preparedSchemaHeaders === prepared &&
@@ -149,7 +150,6 @@ class AgentDatabaseStartupAdmission {
           prepared.headers.set(pathname, { version, writerAppVersion, agentSchemaMeta });
         }
       };
-    };
   }
 
   takePreparedSchemaHeaders(env: NodeJS.ProcessEnv) {
@@ -232,18 +232,15 @@ class AgentDatabaseStartupAdmission {
       const readiness = options.forWrite === false ? pending.readReady : pending.completion;
       return readiness && racePromiseWithAbortSignal(readiness, signal);
     }
-    // Allow five minutes for slow-host startup, plus a minute per queued inspection batch.
-    const timeoutMs =
-      GATEWAY_STARTUP_ADMISSION_WAIT_MS +
-      Math.ceil(this.pending.size / AGENT_DATABASE_PREFLIGHT_CONCURRENCY) * 60_000;
+    // Bound this caller without cancelling the Gateway's preparation or native authority.
     return raceWithTimeout(
       pending.completion,
-      timeoutMs,
+      1_000,
       () => {
         throw new AgentDatabaseAdmissionError({
           ...pending.refusal,
           repairHint:
-            "This agent is still preparing. Retry the request after background inspection and preparation finish.",
+            "Agent database verification and preparation in progress. Retry the request shortly.",
         });
       },
       { signal, ref: false },
@@ -388,6 +385,7 @@ class AgentDatabaseStartupAdmission {
       const work = runInDetachedAsyncContext(async () => {
         const preparation: { maintenance?: () => Promise<void>; withdraw?: () => void } = {};
         let revokeReadAdmission: (() => void) | undefined;
+        let integrity: ReturnType<typeof prepareAgentDatabaseStartupVerification>;
         const publicationComplete = createDeferredCore();
         const releasePublication = () => {
           if (this.publishingAgentId === agentId) {
@@ -478,6 +476,13 @@ class AgentDatabaseStartupAdmission {
           await racePromiseWithAbortSignal(activation.preparationReady, this.signal);
           assertCurrent();
           const preparationOptions = { env, assertCurrent, signal: this.signal };
+          if (canReadBeforeOpen) {
+            integrity = prepareAgentDatabaseStartupVerification(
+              { agentId, paths, env, signal: this.signal },
+              activation,
+              this.verifying,
+            );
+          }
           await withSqliteReadOnlyWorkerScope(
             async () => {
               await assertNotDeleted();
@@ -546,8 +551,6 @@ class AgentDatabaseStartupAdmission {
                   }
                 };
                 if (canReadBeforeOpen && activation.captureReadAdmission) {
-                  // Exact existing schemas can serve committed snapshots while full integrity
-                  // gates writes. Native readers retain schema, file, and quarantine checks.
                   await preparePendingAgentDatabaseRead(refusal, { env, assertCurrent }, publish);
                   log.info("agent database reads ready while writable inspection continues", {
                     agentId,
@@ -631,6 +634,8 @@ class AgentDatabaseStartupAdmission {
             ...recoveryTiming(recovery),
           });
         } catch (error) {
+          integrity?.revoke();
+          integrity = undefined;
           if (!this.stopped) {
             const reason = formatErrorMessage(error);
             failPendingAgentDatabase(refusal, error, { env });
@@ -656,6 +661,9 @@ class AgentDatabaseStartupAdmission {
           }
           readReady.resolve();
           completion.resolve();
+        }
+        if (integrity) {
+          this.track(runInDetachedAsyncContext(integrity.verify));
         }
         // End the admission borrow and publication turn before advisory repair.
         if (!readAgentDatabaseAdmissionRefusal(agentId, { env }) && !this.stopped) {

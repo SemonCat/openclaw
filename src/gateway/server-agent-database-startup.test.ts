@@ -4,7 +4,12 @@ import { DatabaseSync } from "node:sqlite";
 import type { Worker } from "node:worker_threads";
 import { afterEach, expect, it, vi } from "vitest";
 import { closeGatewayTestWebSocket } from "../../test/helpers/gateway-websocket.js";
-import { awaitGateBeforeSettlement, withinTest } from "../../test/helpers/promise.js";
+import { waitForFile } from "../../test/helpers/process-wait.js";
+import {
+  awaitGateBeforeSettlement,
+  withinTest,
+  withTestTimeout,
+} from "../../test/helpers/promise.js";
 import { observeHostDataSql } from "../../test/helpers/sqlite-statement-execution-counter.js";
 import { saveAuthProfileStore } from "../agents/auth-profiles.js";
 import { modelDefinition } from "../agents/model-auth.fixtures.test-support.js";
@@ -29,13 +34,14 @@ import { waitForSessionTranscriptIndexReconcile } from "../config/sessions/sessi
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   readSqliteDatabaseCleanClose,
+  readSqliteDatabaseIntegrityVerification,
   retireSqliteDatabaseAdmissionForPath,
   revokeSqliteDatabaseAdmissionsForPath,
 } from "../infra/sqlite-database-admission.js";
 import { sqliteWorkerPreloadEnv } from "../infra/sqlite-worker-preload.test-support.js";
 import * as workerCpu from "../infra/worker-cpu.js";
 import * as logging from "../logging/subsystem.js";
-import { runExec } from "../process/exec.js";
+import { spawnCommand } from "../process/exec.js";
 import * as spawnBroker from "../process/spawn-broker/context.js";
 import {
   activateSecretsRuntimeSnapshotWithSource,
@@ -256,6 +262,9 @@ it.for([
           raw.exec(
             "PRAGMA foreign_keys=OFF; CREATE TABLE broken_parent(id INTEGER PRIMARY KEY); CREATE TABLE broken_child(parent_id REFERENCES broken_parent(id)); INSERT INTO broken_child VALUES (42)",
           );
+        } else if (outcome === "shutdown-preparation") {
+          // Repair keeps full verification before writes; exact-schema verification is background.
+          raw.exec("DROP INDEX idx_agent_session_nodes_active");
         }
       } finally {
         raw.close();
@@ -343,10 +352,18 @@ it.for([
         if (params.agentIds?.has(agentId)) {
           sessionPrepared = true;
           if (outcome === "recover") {
-            const result = await runExec(process.execPath, ["-e", "console.log(process.ppid)"], {
-              logOutput: false,
-            });
-            preparationParent = Number(result.stdout);
+            const parentPath = path.join(root, "preparation-parent");
+            // This probe observes broker ownership, independently of buffered output transport.
+            await spawnCommand(
+              [
+                process.execPath,
+                "-e",
+                "require('node:fs').writeFileSync(process.argv[1], String(process.ppid))",
+                parentPath,
+              ],
+              { stdio: "ignore" },
+            );
+            preparationParent = Number(fs.readFileSync(parentPath, "utf8"));
             preparationEntered.resolve();
             await preparationRelease.promise;
           }
@@ -405,7 +422,7 @@ it.for([
         await assertOpenClawDatabasesReady({ env, operation: "gateway-startup", config: cfg });
         inspectionSettled = admission.pendingPreparation;
         waitForHealthyAgent = () =>
-          admission.waitForAgentPreparation(healthyAgentId, { env, signal, forWrite: true });
+          admission.waitForAgentPreparation(healthyAgentId, { env, signal });
         // Other Unix hosts exercise the broker context without pretending their OS is Linux.
         if (brokerExpected && !nativeBroker) {
           suppliedBroker = await spawnBroker.startGatewaySpawnBroker({
@@ -681,6 +698,99 @@ it.for([
     }
   },
 );
+
+it("admits session mutations and one chat input while the full verifier is held", async ({
+  signal,
+}) => {
+  testState.agentsConfig = { ownership: "explicit", entries: { main: {} } };
+  testState.agentConfig = { systemAgent: { agentId: "main" } };
+  const env = { ...process.env };
+  const cfg = loadGatewayTestConfig();
+  setRuntimeConfigSnapshot(cfg);
+  const sessionKey = "agent:main:bounded-admission";
+  const scope = { agentId: "main", env, sessionKey, sessionId: "bounded-admission" };
+  await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+  const pathname = openOpenClawAgentDatabase(scope).path;
+  await closeDatabases();
+  revokeSqliteDatabaseAdmissionsForPath(pathname);
+  const pause = pauseIntegrityInspection({
+    root: resolveStateDir(env),
+    pathname,
+    pausePreparation: true,
+  });
+  Object.assign(env, pause.env);
+  let server: Awaited<ReturnType<typeof startTestGatewayServer>> | undefined;
+  let client: Awaited<ReturnType<typeof connectWebchatClient>> | undefined;
+  let portClaim: TestPortClaim | undefined;
+  let startup: Promise<Awaited<ReturnType<typeof startTestGatewayServer>>> | undefined;
+  try {
+    portClaim = await acquireTestPortBlock({ offsets: [0, 1, 2, 3, 4] });
+    const selectedPort = portClaim.port;
+    const claimedPort = portClaim;
+    startup = withAgentDatabaseStartupAdmission(async () => {
+      await assertOpenClawDatabasesReady({ env, operation: "gateway-startup", config: cfg });
+      portClaim = undefined;
+      return startTestGatewayServer(claimedPort, {
+        bind: "loopback",
+        auth: { mode: "none" },
+      });
+    }).then((started) => {
+      server = started;
+      return started;
+    });
+    await withinTest(waitForFile(pause.preparationEnteredPath, signal), signal);
+    server = await withinTest(
+      withTestTimeout(
+        startup,
+        15_000,
+        "Gateway admission stayed blocked by the held full verifier",
+      ),
+      signal,
+    );
+    await withinTest(server.startupSettled, signal);
+    await vi.waitFor(() =>
+      expect(readAgentDatabaseAdmissionRefusal("main", { env })).toBeUndefined(),
+    );
+    expect(fs.existsSync(pause.preparationReleasePath)).toBe(false);
+    expect(readSqliteDatabaseIntegrityVerification(pathname)).toBeUndefined();
+    expect(readSqliteDatabaseCleanClose(pathname)).toBe(false);
+    expect((await probeGateway(selectedPort, "/readyz")).status).toBe(200);
+    client = await connectWebchatClient({ port: selectedPort });
+    expect(
+      await rpcReq(client, "sessions.patch", {
+        key: sessionKey,
+        label: "Admitted during verification",
+      }),
+    ).toMatchObject({ ok: true });
+    const dispatched = createDeferredCore();
+    gatewayReplyMock.mockImplementationOnce(async () => {
+      dispatched.resolve();
+      return { text: "Accepted while verification is held." };
+    });
+    const input = {
+      sessionKey,
+      message: "One accepted input during verification.",
+      idempotencyKey: "bounded-admission-once",
+    };
+    const first = await rpcReq<{ runId: string }>(client, "chat.send", input);
+    expect(first).toMatchObject({ ok: true });
+    await withinTest(dispatched.promise, signal);
+    const replay = await rpcReq<{ runId: string }>(client, "chat.send", input);
+    expect(replay).toMatchObject({ ok: true, payload: { runId: first.payload?.runId } });
+    expect(gatewayReplyMock).toHaveBeenCalledOnce();
+    expect(fs.existsSync(pause.preparationReleasePath)).toBe(false);
+    expect(readSqliteDatabaseIntegrityVerification(pathname)).toBeUndefined();
+  } finally {
+    fs.writeFileSync(pause.releasePath, "resume");
+    fs.writeFileSync(pause.preparationReleasePath, "resume");
+    await Promise.allSettled(startup ? [startup] : []);
+    if (client) {
+      await closeGatewayTestWebSocket(client);
+    }
+    await server?.close();
+    await portClaim?.release();
+  }
+});
 
 it("admits an unsealed fleet including reserved system agents while skipping an unowned leftover", async ({
   signal,

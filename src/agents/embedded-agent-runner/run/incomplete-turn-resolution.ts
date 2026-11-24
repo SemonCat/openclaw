@@ -2,6 +2,7 @@ import { hasOnlyAssistantReasoningContent } from "@openclaw/ai/internal/shared";
 import { isProviderRefusalAssistantError } from "@openclaw/llm-core/diagnostics";
 import { getReplyPayloadMetadata } from "../../../auto-reply/reply-payload.js";
 import { formatErrorMessage } from "../../../infra/errors.js";
+import { formatProviderRefusalText } from "../../../shared/assistant-error-format.js";
 import {
   hasAcceptedSessionSpawn,
   hasCompletionMessageSessionSpawn,
@@ -194,9 +195,11 @@ export function resolveIncompleteTurnPayloadText(params: {
           code: failureFacts.code,
         }))
       : undefined);
+  const providerRefusalText = assistant ? formatProviderRefusalText(assistant) : undefined;
   if (params.hadPotentialSideEffects || params.attempt.replayMetadata.hadPotentialSideEffects) {
-    return promptFailureText
-      ? `${promptFailureText} Note: some tool actions may have already been executed — please verify before retrying.`
+    const failureText = promptFailureText ?? providerRefusalText;
+    return failureText
+      ? `${failureText} Note: some tool actions may have already been executed — please verify before retrying.`
       : MISSING_REPLY_SIDE_EFFECT_NOTICE_TEXT;
   }
   if (textToolCallFailureText) {
@@ -205,8 +208,8 @@ export function resolveIncompleteTurnPayloadText(params: {
   if (preflightFailureText !== undefined) {
     return preflightFailureText;
   }
-  if (assistant && isProviderRefusalAssistantError(assistant)) {
-    return formatUserFacingAssistantErrorText(assistant);
+  if (providerRefusalText) {
+    return providerRefusalText;
   }
   const authFailure = params.terminalFailure;
   const reason = authFailure?.assistantProfileFailureReason;

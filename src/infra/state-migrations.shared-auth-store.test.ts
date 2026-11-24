@@ -42,6 +42,11 @@ import {
   type OpenClawTestState,
 } from "../test-utils/openclaw-test-state.js";
 import type { EngineConnection } from "./sql-connection.js";
+import {
+  readSqliteDatabaseCleanClose,
+  readSqliteDatabaseIntegrityVerification,
+} from "./sqlite-database-admission.js";
+import { assertSqliteIntegrity } from "./sqlite-integrity.js";
 import { readMainDatabasePosixLocks } from "./sqlite-posix-locks.test-support.js";
 import { extractSqliteTableSchema } from "./sqlite-schema-sql.js";
 import * as doctor from "./state-migrations.doctor.js";
@@ -342,12 +347,17 @@ describe("shared auth relocation lifecycle", () => {
         expect(source.prepare("SELECT value_json FROM cache_entries").get()?.value_json).toBe(
           '"untouched"',
         );
-      }
-      if (integrityCheck !== "full") {
-        // Successful QUICK relocation must not admit a later FULL runtime open.
-        expect(() =>
-          openOpenClawAgentDatabase({ agentId: "main", path: sourcePath, env: state.env }),
-        ).toThrow(/integrity_check.*idx_agent_cache_updated/su);
+        if (integrityCheck !== "full") {
+          // Bounded ordinary admission cannot certify the relocated source as FULL-verified.
+          expect(readSqliteDatabaseIntegrityVerification(sourcePath)).toBeUndefined();
+          expect(readSqliteDatabaseCleanClose(sourcePath)).toBe(false);
+          openOpenClawAgentDatabase({ agentId: "main", path: sourcePath, env: state.env });
+          expect(readSqliteDatabaseIntegrityVerification(sourcePath)).toBeUndefined();
+          expect(readSqliteDatabaseCleanClose(sourcePath)).toBe(false);
+        }
+        expect(() => assertSqliteIntegrity(source, sourcePath, { check: "full" })).toThrow(
+          /integrity_check.*idx_agent_cache_updated/su,
+        );
       }
     },
   );

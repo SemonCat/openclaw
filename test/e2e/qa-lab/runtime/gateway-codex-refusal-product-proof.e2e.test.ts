@@ -55,7 +55,9 @@ it.each(["bio", "cyber", "misalignment", "retryable"])(
       ? undefined
       : paused
         ? "Your request couldn't be completed: Chat stopped as a precaution. Review the findings in chat before continuing."
-        : `Your request couldn't be completed: The provider refused this request (category: ${failureKind}). Revise the request and try again.`;
+        : failureKind === "cyber"
+          ? "Your request couldn't be completed: The AI provider refused this request because it flagged possible cybersecurity risk (cyber_policy). Review the request and the provider's access requirements before continuing. Some actions may have completed; check their results."
+          : `Your request couldn't be completed: The provider refused this request (category: ${failureKind}). Revise the request and try again.`;
     const { CODEX_APP_SERVER_VERSION } = await loadBundledPluginFacade<{
       CODEX_APP_SERVER_VERSION: string;
     }>({ pluginId: "codex", artifactBasename: "test-api.js" });

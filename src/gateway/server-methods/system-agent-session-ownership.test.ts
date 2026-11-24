@@ -1,16 +1,21 @@
-// System-agent session tests cover caller ownership and response projection.
-
-import "./system-agent-transcript.mocks.test-support.js";
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { awaitGateBeforeSettlement, createDeferred } from "../../../test/helpers/promise.js";
+// System-agent session tests cover caller ownership and response projection.
+import "./system-agent-transcript.mocks.test-support.js";
 import { createOperationalRunInstanceRef } from "../../agents/admitted-run-context.js";
 import { withGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
 import {
   claimAgentRunDelegatedAuthority,
   releaseAgentRunDelegatedAuthority,
+  validateAgentRunDelegatedAuthority,
 } from "../../infra/agent-run-registry.js";
+import type { SystemAgentApprovalRequestPayload } from "../../infra/system-agent-approvals.js";
 import { resetCommandQueueStateForTest } from "../../process/command-queue.test-support.js";
 import { SystemAgentWizardAnswerError } from "../../system-agent/chat-engine.js";
+import { createAgentRuntimeApprovalAuthorityValidator } from "../agent-runtime-approval-authority.js";
+import { createAgentRuntimeIdentity } from "../agent-runtime-identity-token.js";
+import { createTestApprovalFixture } from "../exec-approval-manager.test-support.js";
 import { gatewayProfile } from "../server/client-fixtures.test-support.js";
 import { systemAgentHandlers, type SystemAgentChatSession } from "./system-agent.js";
 import type { GatewayClient, GatewayRequestContext, RespondFn } from "./types.js";
@@ -179,6 +184,141 @@ afterEach(() => {
 });
 
 describe("openclaw.chat session ownership", () => {
+  it.for([true, false])(
+    "uses the verified wire caller with supplied delegation=%s and refuses a closed run",
+    async (supplied, testContext) => {
+      const sessions = new Map<string, SystemAgentChatSession>();
+      const context = makeContext(sessions);
+      const { manager, track } = createTestApprovalFixture<SystemAgentApprovalRequestPayload>(
+        testContext,
+        {
+          approvalKind: "system-agent",
+          resolveAllowedDecisions: (request) => request.allowedDecisions,
+          validateAgentRuntimeDelegatedAuthority: validateAgentRunDelegatedAuthority,
+        },
+      );
+      const approvalRequested = createDeferred<string>();
+      context.systemAgentApprovalManager = manager;
+      context.broadcast = vi.fn();
+      context.forwardSystemAgentApprovalRequest = async (event) => {
+        approvalRequested.resolve(event.id);
+        return true;
+      };
+      context.validateAgentRuntimeApprovalAuthority =
+        createAgentRuntimeApprovalAuthorityValidator();
+      const operationalRunInstance = createOperationalRunInstanceRef("wire-owner-run");
+      const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
+      const identity = await createAgentRuntimeIdentity({
+        agentId: "main",
+        sessionKey: "agent:main:wire-owner",
+        operationalRunInstance,
+        approvalAuthority: authority,
+        fullPermission: true,
+      });
+      const client = makeClient({ connId: "wire", deviceId: "wire-device" });
+      client.internal = { agentRuntimeIdentity: expectDefined(identity, "wire identity") };
+      const params = {
+        sessionId: "wire-owner",
+        message: "inspect configuration",
+        ...(supplied
+          ? { delegation: { agentId: "untrusted", sessionKey: "agent:untrusted:other" } }
+          : {}),
+      };
+      try {
+        expect((await callChat(context, params, client)).ok).toBe(true);
+        expect(createdEngineOptions[0]).toMatchObject({
+          requesterAgentId: "main",
+          operatorApprovalOnly: true,
+        });
+        const engine = expectDefined(createdEngines[0], "wire engine");
+        expect(engine.handle).toHaveBeenCalledWith("inspect configuration");
+        const proposal = { operation: { kind: "gateway-restart" }, hash: "a".repeat(64) };
+        engine.getPendingOperatorProposal.mockReturnValue(proposal);
+        engine.resolveOperatorApproval.mockImplementation((decision, _hash, guard) => {
+          if (decision !== "allow-once") {
+            return null;
+          }
+          guard();
+          return { text: "Applied", action: "none", applied: true };
+        });
+        const applying = track(callChat(context, { ...params, message: "apply proposal" }, client));
+        const approvalId = await awaitGateBeforeSettlement(
+          approvalRequested.promise,
+          applying,
+          "wire proposal settled before requesting human approval",
+        );
+        expect(engine.resolveOperatorApproval).not.toHaveBeenCalled();
+        expect(await manager.getSnapshot(approvalId)).toMatchObject({
+          request: {
+            proposalHash: proposal.hash,
+            agentId: "main",
+            sessionKey: "agent:main:wire-owner",
+            sessionId: params.sessionId,
+          },
+        });
+        expect(sessions.get(params.sessionId)?.pendingApproval).toMatchObject({
+          id: approvalId,
+          proposalHash: proposal.hash,
+        });
+        expect(await manager.resolve(approvalId, "allow-once", "operator-ui")).toBe(true);
+        expect((await applying).ok).toBe(true);
+        expect(engine.resolveOperatorApproval).toHaveBeenCalledWith(
+          "allow-once",
+          proposal.hash,
+          expect.any(Function),
+          undefined,
+        );
+      } finally {
+        releaseAgentRunDelegatedAuthority(authority);
+      }
+      const ownedSession = expectDefined(sessions.get(params.sessionId), "owned wire session");
+      ownedSession.lastUsedAt = 1;
+      for (const staleInput of [
+        params,
+        { sessionId: params.sessionId },
+        { sessionId: params.sessionId, reset: true },
+      ]) {
+        await expect(callChat(context, staleInput, client)).rejects.toThrow(
+          "authority is no longer active",
+        );
+        expect(sessions.get(params.sessionId)).toBe(ownedSession);
+        expect(ownedSession.lastUsedAt).toBe(1);
+      }
+      expect(transcriptStoreMocks.appendReset).not.toHaveBeenCalled();
+      expect(createdEngines[0]?.handle).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("refuses a fresh wire welcome when authority closes during inference preparation", async () => {
+    const sessions = new Map<string, SystemAgentChatSession>();
+    const context = makeContext(sessions);
+    context.validateAgentRuntimeApprovalAuthority = createAgentRuntimeApprovalAuthorityValidator();
+    const operationalRunInstance = createOperationalRunInstanceRef("wire-welcome-run");
+    const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
+    const identity = await createAgentRuntimeIdentity({
+      agentId: "main",
+      sessionKey: "agent:main:wire-welcome",
+      operationalRunInstance,
+      approvalAuthority: authority,
+    });
+    const client = makeClient({ connId: "wire-welcome" });
+    client.internal = { agentRuntimeIdentity: expectDefined(identity, "wire welcome identity") };
+    inferenceFallbackMocks.verifySystemAgentInferenceWithFallback.mockImplementationOnce(
+      async () => {
+        releaseAgentRunDelegatedAuthority(authority);
+        return { ok: true, binding: {} };
+      },
+    );
+    try {
+      await expect(callChat(context, { sessionId: "wire-welcome" }, client)).rejects.toThrow(
+        "authority is no longer active",
+      );
+      expect(sessions.size).toBe(0);
+    } finally {
+      releaseAgentRunDelegatedAuthority(authority);
+    }
+  });
+
   it("binds a new non-delegated session and rejects another principal", async () => {
     const sessions = new Map<string, SystemAgentChatSession>();
     const context = makeContext(sessions);

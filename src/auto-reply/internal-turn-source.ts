@@ -35,3 +35,15 @@ export function normalizeInternalTurnContext(
     }
   }
 }
+
+/** Includes the shipped heartbeat/SDK labels as well as ordinary event handoffs. */
+export function isExecCompletionTurn(
+  ctx: Pick<MsgContext, "InternalTurnSource" | "InputProvenance">,
+): boolean {
+  return (
+    ctx.InternalTurnSource === "exec" ||
+    (ctx.InputProvenance?.kind === "internal_system" &&
+      (ctx.InputProvenance.sourceTool === "exec" ||
+        ctx.InputProvenance.sourceTool === "exec-event"))
+  );
+}

@@ -4,6 +4,7 @@ import type { Result } from "@openclaw/normalization-core/result";
 import { isSessionActorCommand } from "../config/sessions/session-actor-command.js";
 import { materializeErrorStack } from "../infra/error-graph-internal.js";
 import { sqlPublicationAnchor } from "../infra/sql-connection.js";
+import { recordSqliteDatabaseIntegrity } from "../infra/sqlite-database-admission.js";
 import { createSqliteLifecycleAggregateError } from "../infra/sqlite-lifecycle-errors.js";
 import {
   assertTransactionUsable,
@@ -41,6 +42,7 @@ import { prepareOpenClawAgentDatabaseWorkerLease } from "./openclaw-agent-db-lea
 import { refreshOpenClawAgentDatabaseSchema } from "./openclaw-agent-db-schema-refresh.js";
 import {
   getOpenClawAgentDatabaseValidation,
+  publishOpenClawAgentDatabaseSchema,
   type OpenClawAgentDatabaseValidation,
 } from "./openclaw-agent-db-validation-cache.js";
 import {
@@ -178,8 +180,8 @@ function openAgentDatabaseBackend(
   let releaseBorrow: (() => void) | undefined;
   let identity: AgentDatabaseFileExecutionIdentity | undefined;
   let openingFailure: { error: unknown } | undefined;
-  let startupJournalRequested = false;
   type RequestPreparation = ReturnType<typeof readAgentDatabaseRequestPreparation>;
+  let startup: RequestPreparation | undefined;
   let publicationPreparation: RequestPreparation | undefined;
   const openShared = () => {
     if (!shared) {
@@ -192,10 +194,10 @@ function openAgentDatabaseBackend(
     }
     return shared;
   };
-  const withPreparation = <T>(preparation: RequestPreparation, run: () => T): T => {
-    startupJournalRequested = preparation.startupJournal;
+  const withPreparation = <T>(preparation: RequestPreparation | undefined, run: () => T): T => {
+    startup = preparation;
     try {
-      return preparation.deletion
+      return preparation?.deletion
         ? withAgentDeletionWorkerCleanup(
             preparation.deletion,
             {
@@ -210,7 +212,7 @@ function openAgentDatabaseBackend(
           )
         : run();
     } finally {
-      startupJournalRequested = false;
+      startup = undefined;
     }
   };
   const readDeletionJournal = () =>
@@ -255,7 +257,8 @@ function openAgentDatabaseBackend(
         };
         lease.validation = preparation.validation;
         lease.integrityRevoked = preparation.integrityRevoked;
-        lease.startupRepair = startupJournalRequested
+        lease.startupIntegrityRequired = startup?.startupIntegrityRequired;
+        lease.startupRepair = startup?.startupJournal
           ? maintenance.repairStartupIntegrity.bind(undefined, lease.receipt)
           : undefined;
       } catch (error) {
@@ -347,14 +350,18 @@ function openAgentDatabaseBackend(
     }
     // A fresh open already admitted the schema; publication below still checks its live receipt.
     if (refreshSchema && !validation) {
-      validation = refreshOpenClawAgentDatabaseSchema(database, admitOpen);
+      validation = refreshOpenClawAgentDatabaseSchema(
+        database,
+        admitOpen,
+        !startup?.startupIntegrityRequired,
+      );
     }
     requestSqliteWorkerOperationAdmission({
       stage: "prepare",
       facts: {
         identity,
         validation,
-        ...(startupJournalRequested ? { agentDeletionJournalPresent: readDeletionJournal() } : {}),
+        ...(startup?.startupJournal ? { agentDeletionJournalPresent: readDeletionJournal() } : {}),
       },
     });
     return database;
@@ -377,7 +384,7 @@ function openAgentDatabaseBackend(
     const signal = agentDatabaseStartupInspectionSignal(
       expectDefined(preparation.startupCancellation, "Startup inspection cancellation"),
     );
-    startupJournalRequested = preparation.startupJournal;
+    startup = preparation;
     const steps = openClaimedWriterSteps(true);
     try {
       let step = steps.next();
@@ -396,7 +403,7 @@ function openAgentDatabaseBackend(
         }
       }
     } finally {
-      startupJournalRequested = false;
+      startup = undefined;
     }
   };
   const openWriter = (refreshSchema = false) =>
@@ -415,7 +422,7 @@ function openAgentDatabaseBackend(
       stage,
       facts: {
         identity,
-        ...(startupJournalRequested ? { agentDeletionJournalPresent: readDeletionJournal() } : {}),
+        ...(startup?.startupJournal ? { agentDeletionJournalPresent: readDeletionJournal() } : {}),
         ...(publication ? { publication } : {}),
       },
     };
@@ -525,6 +532,19 @@ function openAgentDatabaseBackend(
     }
     if (command.type === "database.prepareWrite") {
       openWriter(true);
+      return undefined;
+    }
+    if (command.type === "database.integrityVerified") {
+      const opened = openWriter();
+      admit("commit");
+      recordSqliteDatabaseIntegrity(sqlPublicationAnchor(opened.db), command.input.verifiedAt);
+      const validation = getOpenClawAgentDatabaseValidation(opened);
+      if (validation) {
+        validation.integrityVerifiedAt = command.input.verifiedAt;
+      }
+      // Publish the completed receipt through the same native admission owner.
+      publishOpenClawAgentDatabaseSchema(opened);
+      requestSqliteWorkerOperationAdmission({ stage: "prepare", facts: { identity, validation } });
       return undefined;
     }
     if (command.type === "database.walMaintenance") {
@@ -653,7 +673,7 @@ function openAgentDatabaseBackend(
       }
       if (command.type === "database.domain.publish") {
         try {
-          withPreparation(publicationPreparation ?? { startupJournal: false }, () =>
+          withPreparation(publicationPreparation, () =>
             domain.cleanupPublication(command.input.id),
           );
         } finally {

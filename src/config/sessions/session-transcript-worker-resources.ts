@@ -1,16 +1,16 @@
+import { addAbortListener } from "node:events";
 import path from "node:path";
 import type { Result } from "@openclaw/normalization-core/result";
 import { isWorkerIdleForPressure, joinOwnedWorkerTasks } from "@openclaw/worker-runtime";
 import { racePromiseWithAbortSignal } from "../../../packages/retry/src/index.js";
 import { encodeAgentDatabaseReaderRequest } from "../../infra/agent-database-readers.js";
 import type { UsageCostWorkerDatabase } from "../../infra/session-cost-usage-worker.types.js";
-import type { DatabasePathIdentity } from "../../infra/sqlite-worker-identity.js";
 import { SESSION_TRANSCRIPT_FOREGROUND_WORKERS } from "../../infra/worker-pool-sizing.js";
 import { WorkerTaskError } from "../../infra/worker-task-pool.js";
+import { getGatewayShutdownCleanupSignal } from "../../process/gateway-work-admission.js";
 import { normalizeAgentId } from "../../routing/session-key.js";
 import { runInDetachedAsyncContext } from "../../shared/detached-async-context.js";
 import { runWithAgentDatabaseReadAdmissionTurn } from "../../state/agent-database-admission.js";
-import type { OpenClawAgentDatabaseOptions } from "../../state/openclaw-agent-db-contract.js";
 import {
   assertAgentDatabaseResourceAdmission,
   matchesAgentDatabaseReadCandidatePath,
@@ -54,39 +54,19 @@ import {
   sessionDiscoveryConfig,
 } from "./session-transcript-worker-readers.js";
 import type {
+  SessionHistoryDatabaseTarget,
+  HistoryDatabaseResource,
   SessionHistoryWorkerInput,
   SessionTranscriptWorkerValues,
 } from "./session-transcript-worker.types.js";
 
 export type { SessionHistoryWorkerLane } from "./session-transcript-read-pools.js";
 
-export type SessionDatabaseCleanup = { run: () => Promise<void> };
-
-/** Physical path for work; callers' lexical paths select the same owner for cleanup. */
-export type SessionHistoryDatabaseTarget = OpenClawAgentDatabaseOptions & {
-  requestedPaths?: readonly string[];
-  readIdentity?: DatabasePathIdentity;
-  readSourcePath?: string;
-  /** Capture a cold physical source after admission and before the row request. */
-  prepareRead?: () => void;
-};
-
-export type HistoryDatabaseResource = {
-  database: { agentId: string; path: string };
-  pending: number;
-  revoked: boolean;
-  nativeLanes: Set<SessionDatabaseWorkerLane>;
-  hostEffects: Set<Promise<unknown>>;
-  cleanups: Set<SessionDatabaseCleanup>;
-  aborters: Set<() => void>;
-  closing?: Promise<void>;
-  unregister: () => void;
-  observeMaintenance: () => void;
-  retainAlias: (alias: string) => void;
-  retainCandidate: (candidate: SessionStoreReadCandidate) => void;
-  matchesPath: (pathname: string) => boolean;
-  retire: () => Promise<void>;
-};
+export type {
+  SessionDatabaseCleanup,
+  SessionHistoryDatabaseTarget,
+  HistoryDatabaseResource,
+} from "./session-transcript-worker.types.js";
 
 const historyDatabases = new Map<string, HistoryDatabaseResource>();
 // An exact lexical lookup derives from the physical owner; it owns no separate lifecycle.
@@ -230,6 +210,8 @@ export function rotateDatabaseWorkers(lane: SessionDatabaseWorkerLane): Promise<
 
 export function clearDatabaseWorkerIdleRetirement(lane: SessionDatabaseWorkerLane): void {
   lane.idleSince = undefined;
+  lane.idleCleanupListener?.[Symbol.dispose]();
+  lane.idleCleanupListener = undefined;
   historyClearTimeout(lane.idleTimer);
   lane.idleTimer = undefined;
 }
@@ -246,10 +228,17 @@ export function armDatabaseWorkerIdleRetirement(lane: SessionDatabaseWorkerLane)
     return;
   }
   lane.idleSince = performance.now();
+  const cleanupSignal = getGatewayShutdownCleanupSignal();
+  // Accepted reads keep their lane until settlement; then shutdown needs no warm retention.
+  if (cleanupSignal.aborted) {
+    retireIdleDatabaseWorkers();
+    return;
+  }
+  lane.idleCleanupListener = addAbortListener(cleanupSignal, () => retireIdleDatabaseWorkers());
   const idleMs = lane === historyLane || lane === transcriptSearchLane ? 5 * 60_000 : 90_000;
   lane.idleTimer = runInDetachedAsyncContext(() =>
     historySetTimeout(() => {
-      lane.idleTimer = undefined;
+      clearDatabaseWorkerIdleRetirement(lane);
       void rotateDatabaseWorkers(lane).catch((error: unknown) => {
         process.emitWarning(`${lane.name} worker retirement failed: ${String(error)}`);
       });

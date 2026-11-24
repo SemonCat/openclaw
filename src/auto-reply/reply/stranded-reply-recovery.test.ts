@@ -111,3 +111,24 @@ it.each(["isRoomEvent", "sendPolicyDenied", "successfulSourceReplyDelivery"] as 
     expect(recover({ [key]: true })).toEqual({ kind: "none" });
   },
 );
+
+it.each(["exec", "exec-event"])(
+  "never forces private %s prose through the interactive reply retry",
+  (sourceTool) => {
+    const base = createMockFollowupRun({ prompt: "completion" });
+    base.run.inputProvenance = { kind: "internal_system", sourceTool };
+    expect(
+      resolveStrandedReplyRecovery({
+        base,
+        payloads: [
+          { text: "A completed private result that still needs an explicit delivery decision." },
+        ],
+        finalText: "A completed private result that still needs an explicit delivery decision.",
+        sourceReplyDeliveryMode: "message_tool_only",
+        sendPolicyDenied: false,
+        successfulSourceReplyDelivery: false,
+        isRoomEvent: false,
+      }),
+    ).toEqual({ kind: "none" });
+  },
+);

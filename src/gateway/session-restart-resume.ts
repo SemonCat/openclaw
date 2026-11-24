@@ -61,6 +61,7 @@ import {
   activeSessionOperations,
   hasCommittedReplyOperationOutcome,
 } from "../sessions/session-controller.state.js";
+import { assertAgentDatabaseAdmitted } from "../state/agent-database-admission.js";
 import { waitForAgentDatabaseWriteAdmission } from "../state/agent-database-preparation-context.js";
 import { getAgentDatabaseStartupAdmission } from "../state/agent-database-startup.js";
 import { resolveExplicitIncognitoAgentSqliteTarget } from "../state/openclaw-agent-db.paths.js";
@@ -303,7 +304,7 @@ export async function resumeMarkedSessions(params: RestartResumeParams): Promise
   const visited = new Set<string>();
   const readyAgents: string[] = [];
   for (const agentId of listConfiguredSessionStoreAgentIds(context.getRuntimeConfig())) {
-    const prepared = startup?.waitForAgentPreparation(agentId, { forWrite: true, signal });
+    const prepared = startup?.waitForAgentPreparation(agentId, { signal });
     if (!prepared || !startup) {
       readyAgents.push(agentId);
       continue;
@@ -314,7 +315,10 @@ export async function resumeMarkedSessions(params: RestartResumeParams): Promise
       prepared
         .then(() =>
           runWithGatewayIndependentRootWorkAdmission(
-            () => resumeAgentSessions(params, [agentId], visited),
+            () => {
+              assertAgentDatabaseAdmitted(agentId);
+              return resumeAgentSessions(params, [agentId], visited);
+            },
             "startup:deferred-session-resume",
             signal,
           ),

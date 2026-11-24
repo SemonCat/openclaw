@@ -1,4 +1,5 @@
 import { on } from "node:events";
+import { constants, setPriority } from "node:os";
 import { performance } from "node:perf_hooks";
 import { toStringifiedError } from "@openclaw/normalization-core/error-coercion";
 import { serializeNativeErrorResponse } from "./native-error-response.js";
@@ -41,6 +42,9 @@ async function check(input: SqliteIntegrityWorkerInput): Promise<SqliteIntegrity
   let failure: Error | undefined;
   let checkElapsedMs: number | undefined;
   try {
+    if (input.background) {
+      setPriority(0, constants.priority.PRIORITY_LOW);
+    }
     await sendPhase("opening");
     readSqliteIntegrityFileIdentity(input.pathname, input.identity);
     database = openNodeSqliteDatabase(input.pathname, {

@@ -35,6 +35,7 @@ import {
 } from "../test-utils/agent-deletion-journal.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { useAgentDeletionFixture } from "./agent-deletion.test-support.js";
+import { invalidateOpenClawAgentDatabaseIntegrityBeforeMutation } from "./openclaw-agent-db-lease.js";
 import { closeDeletedAgentDatabases, reviveAgentDatabases } from "./openclaw-agent-db-readers.js";
 import {
   closeOpenClawAgentDatabaseByPath as closeAgentDb,
@@ -436,7 +437,8 @@ describe("agent deletion database cleanup authority", () => {
       revokeSqliteDatabaseAdmissionsForPath(f.target.path);
       {
         using writer = openNodeSqliteDatabase(f.target.path);
-        writer.exec("DROP INDEX idx_agent_cache_expiry");
+        // Unique index repair retains verification before the authority-bound mutation.
+        writer.exec("DROP INDEX idx_agent_conversations_identity");
       }
       const operation = vi.fn(() => {});
       await f.withDeletion(async (deletion) => {
@@ -467,7 +469,7 @@ describe("agent deletion database cleanup authority", () => {
       expect(
         readRow(
           f.target.path,
-          "SELECT name FROM sqlite_schema WHERE name='idx_agent_cache_expiry'",
+          "SELECT name FROM sqlite_schema WHERE name='idx_agent_conversations_identity'",
         ),
       ).toBeUndefined();
       expect(operation).not.toHaveBeenCalled();
@@ -478,7 +480,11 @@ describe("agent deletion database cleanup authority", () => {
   it("does not expose cleanup admission to a coalesced operation outside its scope", async () => {
     const f = fixture();
     closeOpenClawAgentDatabasesForTest(f.root);
-    revokeSqliteDatabaseAdmissionsForPath(f.target.path);
+    invalidateOpenClawAgentDatabaseIntegrityBeforeMutation(f.target.path);
+    {
+      using writer = openNodeSqliteDatabase(f.target.path);
+      writer.exec("DROP INDEX idx_agent_conversations_identity");
+    }
     await f.withDeletion(async (deletion) => {
       const { checked, resume } = holdIntegrityCheck();
       const releaseOwner = createDeferred();

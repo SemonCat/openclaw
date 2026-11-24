@@ -1,5 +1,8 @@
-import { beforeEach, expect, it, vi } from "vitest";
-import { resolveQuestionOverGateway } from "./question-gateway-resolver.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  resolveQuestionOverGateway,
+  resolveSecretQuestionOverGateway,
+} from "./question-gateway-resolver.js";
 
 const gateway = vi.hoisted(() => vi.fn());
 // mock-isolation: Exercise resolver authorization and outcomes without real Gateway connections.
@@ -58,6 +61,111 @@ it.each([
     status: "already-terminal",
     reason: expectedReason,
   });
+});
+
+const pendingSecret = {
+  ...pending,
+  questions: [
+    {
+      questionId: "credential",
+      header: "API key",
+      question: "Provide the credential.",
+      options: [],
+      isSecret: true,
+      secretStore: { name: "SERVICE_API_KEY", kind: "secret" },
+    },
+  ],
+} as const;
+
+describe("resolveSecretQuestionOverGateway", () => {
+  beforeEach(() => {
+    gateway.mockReset();
+  });
+
+  it("maps a secret value to the canonical store-bound question without returning it", async () => {
+    const secret = "test-secret-value-that-must-not-be-returned";
+    gateway.mockResolvedValueOnce({ question: pendingSecret }).mockResolvedValueOnce({
+      status: "answered",
+      answers: { answers: { credential: ["stored"] } },
+    });
+
+    const result = await resolveSecretQuestionOverGateway({
+      cfg: {},
+      questionId: id,
+      secretValue: secret,
+      senderId: "mattermost:user-1",
+    });
+
+    expect(result).toEqual({ status: "answered", questionId: "credential" });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(gateway.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          method: "question.get",
+          params: { id },
+          scopes: ["operator.questions"],
+        }),
+      ],
+      [
+        expect.objectContaining({
+          method: "question.resolve",
+          params: {
+            id,
+            answers: { answers: { credential: [secret] } },
+            resolvedBy: "mattermost:user-1",
+          },
+        }),
+      ],
+    ]);
+  });
+
+  it.each([
+    ["non-secret", pending],
+    [
+      "multi-question",
+      {
+        ...pendingSecret,
+        questions: [...pendingSecret.questions, pending.questions[0]],
+      },
+    ],
+  ] as const)("rejects a %s record before forwarding a value", async (_name, questionRecord) => {
+    gateway.mockResolvedValueOnce({ question: questionRecord });
+
+    await expect(
+      resolveSecretQuestionOverGateway({
+        cfg: {},
+        questionId: id,
+        secretValue: "never-forward",
+      }),
+    ).rejects.toThrow("one store-bound secret question");
+    expect(gateway).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["question.get", "QUESTION_NOT_FOUND", "not-found"],
+    ["question.resolve", "QUESTION_ALREADY_TERMINAL", "already-terminal"],
+  ] as const)(
+    "returns a terminal outcome when secret %s races",
+    async (method, reason, expectedReason) => {
+      if (method === "question.resolve") {
+        gateway.mockResolvedValueOnce({ question: pendingSecret });
+      }
+      gateway.mockRejectedValueOnce(
+        Object.assign(new Error(reason), {
+          name: "GatewayClientRequestError",
+          details: { reason },
+        }),
+      );
+
+      await expect(
+        resolveSecretQuestionOverGateway({
+          cfg: {},
+          questionId: id,
+          secretValue: "not-returned",
+        }),
+      ).resolves.toEqual({ status: "already-terminal", reason: expectedReason });
+    },
+  );
 });
 
 it.each([

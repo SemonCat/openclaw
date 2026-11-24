@@ -7,11 +7,11 @@ import {
 } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
 import { isReplaySafeToolCall } from "../../tool-mutation.js";
 import { TOOL_FAILURE_INSTRUCTION } from "../../tool-outcome-instructions.js";
+import { createTerminalToolPresentationTracker } from "../../tool-terminal-outcome.js";
 import { buildAttemptReplayMetadata } from "./attempt-terminal-evidence.js";
 import { buildEmbeddedRunPayloads } from "./payloads.js";
 import { resolveEmbeddedRunAttemptTerminalState } from "./terminal-outcome.js";
 import {
-  createTerminalToolPresentationTracker,
   resolveEmbeddedRunTerminal,
   resolveSettledTurnFinalizationRequest,
 } from "./terminal-resolution.js";

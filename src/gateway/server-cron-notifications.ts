@@ -221,7 +221,7 @@ function resolveCronCompletionWebhook(delivery: CronJob["delivery"]): string | u
   return normalizeHttpWebhookUrl(delivery?.completionDestination?.to) ?? undefined;
 }
 
-function appendCronFailureAlertDetails(
+function appendCronFailureRunStarted(
   message: string,
   runAtMs: number | undefined,
   config: OpenClawConfig,
@@ -515,7 +515,7 @@ async function sendGatewayCronFailureAlertUnderAdmission(
           },
           payload: {
             ...params.payload,
-            text: appendCronFailureAlertDetails(
+            text: appendCronFailureRunStarted(
               params.payload.text ?? "",
               params.runAtMs,
               runtimeConfig,

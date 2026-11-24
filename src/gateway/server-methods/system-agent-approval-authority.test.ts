@@ -10,6 +10,7 @@ import {
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import {
   claimAgentRunDelegatedAuthority,
+  claimAgentRunApprovalAuthority,
   releaseAgentRunDelegatedAuthority,
   resetAgentRunRegistryForTest,
   validateAgentRunDelegatedAuthority,
@@ -17,6 +18,7 @@ import {
 import type { ExecApprovalDecision } from "../../infra/exec-approvals.js";
 import type { SystemAgentApprovalRequestPayload } from "../../infra/system-agent-approvals.js";
 import type { SystemAgentOperation } from "../../system-agent/operation-types.js";
+import { createAgentRuntimeApprovalAuthorityValidator } from "../agent-runtime-approval-authority.js";
 import { createTestApprovalManager } from "../exec-approval-manager.test-support.js";
 import type { WorkerSessionTurnClaim } from "../worker-environments/placement-record.js";
 import { prepareDelegatedSystemAgentApproval } from "./system-agent-approval.js";
@@ -240,28 +242,105 @@ describe("prepareDelegatedSystemAgentApproval", () => {
     );
   });
 
-  it("rechecks authority after queued approval work before the final effect", async (testContext) => {
-    const apply = pausedApply();
-    const { manager, publishResolved, authority, queue } = delegatedApproval(
-      testContext,
-      apply.resolve,
-    );
-    const approvalId = await queue();
-    expect(await manager.resolve(approvalId, "allow-once", "operator-ui")).toBe(true);
-    await apply.started.promise;
-    expect(releaseAgentRunDelegatedAuthority(authority)).toBe(true);
-    apply.release.resolve();
-    await expect(apply.resolve.mock.results[0]?.value).rejects.toThrow(
-      "system-agent approval authority is no longer active",
-    );
-    expect(apply.effect).not.toHaveBeenCalled();
-    await vi.waitFor(() =>
-      expect(publishResolved).toHaveBeenCalledWith(
-        "system-agent",
-        expect.objectContaining({ applicationStatus: "not-applied" }),
-      ),
-    );
-  });
+  it.for(["local-run", "wire-run", "wire-tool"] as const)(
+    "rechecks %s authority after queued approval work before the final effect",
+    async (owner, testContext) => {
+      const proposal = {
+        operation: { kind: "gateway-restart" as const },
+        hash: "b".repeat(64),
+      };
+      const applyStarted = createDeferred();
+      const releaseApply = createDeferred();
+      const applyEffect = vi.fn();
+      const resolveOperatorApproval = vi.fn(
+        async (
+          _decision: "allow-once" | "allow-always" | "deny" | null,
+          _proposalHash: string,
+          beforePersistentApply?: () => void,
+        ) => {
+          if (_decision === null) {
+            return null;
+          }
+          applyStarted.resolve();
+          await releaseApply.promise;
+          beforePersistentApply?.();
+          applyEffect();
+          return null;
+        },
+      );
+      const session = approvalSession(proposal, resolveOperatorApproval);
+      const sessions = new Map([["delegate-race", session]]);
+      const manager = createTestApprovalManager<SystemAgentApprovalRequestPayload>(testContext, {
+        approvalKind: "system-agent",
+        resolveAllowedDecisions: (request) => request.allowedDecisions,
+        validateAgentRuntimeDelegatedAuthority: validateAgentRunDelegatedAuthority,
+      });
+      const publishResolved = vi.fn();
+      const context = {
+        systemAgentApprovalManager: manager,
+        broadcast: vi.fn(),
+        approvalEvents: { publishRequested: vi.fn(), publishResolved },
+        validateAgentRuntimeApprovalAuthority: createAgentRuntimeApprovalAuthorityValidator(),
+      } as unknown as GatewayRequestContext;
+      const operationalRunInstance = createOperationalRunInstanceRef("delegated-run-race");
+      const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
+      const controller = new AbortController();
+
+      let approvalId: string | undefined;
+      const queue = async () => {
+        approvalId = await queueDelegatedApproval({
+          context,
+          sessions,
+          session,
+          sessionId: "delegate-race",
+          delegation: { agentId: "main", sessionKey: "agent:main:main" },
+          proposal,
+          ...(owner.startsWith("wire-")
+            ? {
+                trustedAgentRuntime: {
+                  kind: "agentRuntime" as const,
+                  agentId: "main",
+                  sessionKey: "agent:main:main",
+                  operationalRunInstance,
+                  fullPermission: true,
+                  delegatedAuthority: {
+                    kind: "local" as const,
+                    ...claimAgentRunApprovalAuthority(authority, [controller.signal]),
+                  },
+                },
+              }
+            : {}),
+        });
+      };
+      if (owner.startsWith("wire-")) {
+        // Wire posture alone cannot replace 11.4's host-held automatic grant.
+        await queue();
+      } else {
+        await withGatewayToolCallerIdentity(
+          { agentId: "main", sessionKey: "agent:main:main", operationalRunInstance },
+          queue,
+        );
+      }
+
+      expect(await manager.resolve(approvalId!, "allow-once", "operator-ui")).toBe(true);
+      await applyStarted.promise;
+      if (owner === "wire-tool") {
+        controller.abort();
+      } else {
+        expect(releaseAgentRunDelegatedAuthority(authority)).toBe(true);
+      }
+      releaseApply.resolve();
+      const result = resolveOperatorApproval.mock.results[0]?.value;
+      await expect(result).rejects.toThrow("system-agent approval authority is no longer active");
+      expect(applyEffect).not.toHaveBeenCalled();
+      await vi.waitFor(() =>
+        expect(publishResolved).toHaveBeenCalledWith(
+          "system-agent",
+          expect.objectContaining({ applicationStatus: "not-applied" }),
+        ),
+      );
+    },
+  );
 
   it.each(["run", "tool", "gateway", "worker", "session", "grant"] as const)(
     "fences Full Access when its %s closes during apply preparation",

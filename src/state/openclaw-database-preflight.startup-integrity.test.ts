@@ -84,7 +84,7 @@ it("cold-loads a compatible storage seal without validation SQL or snapshots", a
 });
 
 it.each(["legacy", "malformed", "unknown-policy"])(
-  "runs full agent admission for a %s seal",
+  "uses bounded admission without minting proof for a %s seal",
   async (kind) => {
     const fixture = databaseFixture(tempDirs.make("openclaw-invalid-seal-"));
     const { path: agentPath } = fixture.agent();
@@ -117,7 +117,8 @@ it.each(["legacy", "malformed", "unknown-policy"])(
     const observer = observeSqliteReadSql(requireNodeSqlite().StatementSync.prototype);
     try {
       fixture.agent();
-      expect(observer.queries.filter((sql) => sql === "PRAGMA integrity_check;")).toHaveLength(1);
+      expect(observer.queries.filter((sql) => sql === "PRAGMA integrity_check;")).toHaveLength(0);
+      expect(readSqliteDatabaseCleanClose(agentPath)).toBe(false);
     } finally {
       observer.restore();
     }

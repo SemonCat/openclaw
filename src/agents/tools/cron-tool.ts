@@ -59,6 +59,7 @@ import { buildCronToolDescription } from "./cron-tool-description.js";
 import { createCronToolGatewayCaller } from "./cron-tool-gateway.js";
 import { CronToolOutputSchema } from "./cron-tool-output-schema.js";
 import { formatCronTerminalPresentation } from "./cron-tool-presentation.js";
+import { readCronToolRunHistory } from "./cron-tool-runs.js";
 import {
   assertCronPacingInput,
   createCronToolSchema,
@@ -200,10 +201,13 @@ export function createCronTool(opts?: CronToolOptions): AnyAgentTool {
         !CRON_MANAGEMENT_METHODS.some((method) => method === `cron.${action}`)
       ) {
         throw new Error(
-          "This turn can only list, get, update, run, remove, or bind automations. Use the Automations page for other actions.",
+          "This turn can only list, get, read run history, update, run, remove, or bind automations. Use the Automations page for other actions.",
         );
       }
       assertCronSelfRemoveScope(opts, action, params);
+      if (action !== "runs" && params.waitSeconds !== undefined) {
+        throw new Error('waitSeconds is only supported by action="runs" with the returned runId.');
+      }
       const parsedGatewayOpts = readGatewayCallOptions(params);
       const gatewayOpts: GatewayCallOptions = {
         ...parsedGatewayOpts,
@@ -400,17 +404,21 @@ export function createCronTool(opts?: CronToolOptions): AnyAgentTool {
                 }),
               );
             }
-            case "get":
-            case "runs":
-            case "bind": {
-              const id = requireCronJobIdParam(params);
-              const runId = action === "runs" ? readToolStringParam(params, "runId") : undefined;
+            case "runs": {
               return jsonResult(
-                await callGateway(`cron.${action}`, gatewayOpts, {
-                  id,
-                  ...(runId ? { runId } : {}),
+                await readCronToolRunHistory({
+                  id: requireCronJobIdParam(params),
+                  params,
+                  gatewayOpts,
+                  callGateway,
+                  signal: operationSignal,
                 }),
               );
+            }
+            case "get":
+            case "bind": {
+              const id = requireCronJobIdParam(params);
+              return jsonResult(await callGateway(`cron.${action}`, gatewayOpts, { id }));
             }
             case "add": {
               const canonicalJob = stripCronCreateNullClears(readCronToolJob(params, "add").job);
@@ -644,9 +652,7 @@ export function createCronTool(opts?: CronToolOptions): AnyAgentTool {
               if (result.enqueued !== true || result.run) {
                 return jsonResult(result);
               }
-              const followUp = managementAuthority?.managementOnly
-                ? "check it later on the Automations page"
-                : "check it later with runs jobId runId";
+              const followUp = "check it later with runs jobId runId";
               if (!isRecord(result)) {
                 throw new Error("cron.list returned an invalid inventory response");
               }

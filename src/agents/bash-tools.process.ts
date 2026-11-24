@@ -515,7 +515,7 @@ export function createProcessTool(
               return failText(`Session ${sessionId} is not backgrounded.`);
             }
             const window = resolveLogSliceWindow(params.offset, params.limit);
-            const { slice, totalLines, totalChars } = sliceLogLines(
+            const { slice, totalLines, totalChars, complete } = sliceLogLines(
               record.aggregated,
               window.effectiveOffset,
               window.effectiveLimit,
@@ -548,8 +548,8 @@ export function createProcessTool(
               totalChars,
               truncated: record.truncated,
             });
-            // Reading an ended process delivers its result, so retire its completion like poll.
-            return ended
+            // Only the complete ended log observes the result; a partial page keeps notification custody.
+            return ended && complete
               ? attachInternalToolResultAcknowledgement(result, () =>
                   acknowledgeNotifyOnExit(record),
                 )

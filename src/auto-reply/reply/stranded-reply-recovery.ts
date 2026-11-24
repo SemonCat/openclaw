@@ -6,6 +6,7 @@ import {
 import { isRuntimeToolAllowed } from "../../agents/tool-policy-match.js";
 import { formatSystemTurnPrompt } from "../../sessions/system-turn-prompt.js";
 import type { SourceReplyDeliveryMode } from "../get-reply-options.types.js";
+import { isExecCompletionTurn } from "../internal-turn-source.js";
 import { getReplyPayloadMetadata, isReplyPayloadTerminalContent } from "../reply-payload.js";
 import type { ReplyPayload } from "../types.js";
 import { isStrandedPrivateMessageToolFinal } from "./private-message-tool-final.js";
@@ -32,6 +33,8 @@ export function resolveStrandedReplyRecovery(params: {
 }): StrandedReplyRecovery {
   // Host-owned payloads can still be awaiting transport when completion bookkeeping runs.
   if (
+    // The completion terminal owns its bounded explicit delivery decision.
+    isExecCompletionTurn({ InputProvenance: params.base.run.inputProvenance }) ||
     !isStrandedPrivateMessageToolFinal({
       ...params,
       replyExpectation: resolveReplyExpectation({

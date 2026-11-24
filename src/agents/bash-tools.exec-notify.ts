@@ -17,14 +17,22 @@ import { formatErrorMessage } from "../infra/errors.js";
 import { resolveEventSessionKeyForPolicy } from "../infra/event-session-routing.js";
 import { readExecRequestOwners, withExecRequestOwners } from "../infra/exec-request-context.js";
 import { formatDurationCompact } from "../infra/format-time/format-duration.ts";
-import { withSystemEventOwner } from "../infra/system-event-ownership.js";
-import { enqueueSystemEventWithReceipt } from "../infra/system-events.js";
+import {
+  resolveSystemEventQueueKey,
+  withSystemEventOwner,
+} from "../infra/system-event-ownership.js";
+import {
+  enqueueSystemEventWithReceipt,
+  subscribeSystemEventQueueCapacity,
+  SystemEventQueueFullError,
+} from "../infra/system-events.js";
 import { logWarn } from "../logger.js";
 import { parseAgentSessionKey } from "../routing/session-key.js";
 import { isCronRunSessionKey, isSubagentSessionKey } from "../sessions/session-key-utils.js";
 import {
   processSessionInstanceId,
   recordNotifyOnExitRemoval,
+  recordNotifyOnExitRetryCancel,
   type ProcessSession,
 } from "./bash-process-registry.js";
 import { appendExecTimeoutRetryGuidance, renderExecExitLabel } from "./bash-tools.exec-output.js";
@@ -202,6 +210,7 @@ export async function maybeNotifyOnExit(
         }):\n${output}`
       : `${header}:\n${output}`;
   const eventText = appendExecTimeoutRetryGuidance(summary, session.exitReason);
+  const notifySessionTarget = session.notifySessionTarget;
   const eventSessionKey =
     session.notifySessionTarget?.sessionKey ??
     resolveEventSessionKeyForPolicy(sessionKey, session.eventRouting);
@@ -215,49 +224,98 @@ export async function maybeNotifyOnExit(
   );
   if (!subagentSession && !isSubagentSessionKey(sessionKey)) {
     const agentId = session.agentId ?? parseAgentSessionKey(eventSessionKey)?.agentId;
-    if (!agentId || !session.notifySessionTarget) {
+    if (!agentId || !notifySessionTarget) {
       logWarn(
         `exec: completion ${session.id} has no admitted session destination; inspect its process result.`,
       );
       return;
     }
-    const target = session.notifySessionTarget;
-    try {
-      const followed = await followSessionEventTargetForHost(target);
-      if (followed.status !== "current") {
-        await withholdExecExitNotification(session, target, followed);
+    let retryCancelled = false;
+    let cancelCapacityWait: (() => void) | undefined;
+    const cancelRetry = () => {
+      retryCancelled = true;
+      cancelCapacityWait?.();
+      cancelCapacityWait = undefined;
+      if (session.notifyOnExitRetryCancel === cancelRetry) {
+        session.notifyOnExitRetryCancel = undefined;
+      }
+    };
+    const alreadyCollected = () =>
+      retryCancelled ||
+      session.terminalPollObserved ||
+      session.requestCancelled ||
+      readExecRequestOwners(session)?.some((owner) => owner.signal.aborted);
+    const enqueueCompletion = async () => {
+      if (alreadyCollected()) {
+        cancelRetry();
         return;
       }
-    } catch (error) {
-      // Admission still checks the captured generation and refuses a stale one.
-      logWarn(
-        `exec: completion ${session.id} could not read its session (${formatErrorMessage(error)}).`,
-      );
-    }
-    try {
-      const receipt = enqueueExecExitNotification(
-        eventText,
-        target,
-        processSessionInstanceId(session),
-        {
-          ...eventOptions,
-          sourceRunId: session.originRunId,
-          assertAcceptanceCurrent: session.assertExitNotificationAcceptanceCurrent,
-        },
-      );
-      recordNotifyOnExitRemoval(session, receipt.cancel);
-      void receipt.settled.then(async (outcome) => {
-        if (outcome.status === "failed") {
-          logWarn(
-            `exec: completion delivery failed (${outcome.error}); inspect the process result.`,
+      let followed: SessionEventTargetFollow | undefined;
+      try {
+        followed = await followSessionEventTargetForHost(notifySessionTarget);
+      } catch (error) {
+        // Admission still checks the captured generation and refuses a stale one.
+        logWarn(
+          `exec: completion ${session.id} could not read its session (${formatErrorMessage(error)}).`,
+        );
+      }
+      if (alreadyCollected()) {
+        cancelRetry();
+        return;
+      }
+      if (followed && followed.status !== "current") {
+        cancelRetry();
+        await withholdExecExitNotification(session, notifySessionTarget, followed);
+        return;
+      }
+      try {
+        const receipt = enqueueExecExitNotification(
+          eventText,
+          notifySessionTarget,
+          processSessionInstanceId(session),
+          {
+            ...eventOptions,
+            sourceRunId: session.originRunId,
+            assertAcceptanceCurrent: session.assertExitNotificationAcceptanceCurrent,
+          },
+        );
+        cancelRetry();
+        recordNotifyOnExitRemoval(session, receipt.cancel);
+        void receipt.settled.then((outcome) => {
+          if (outcome.status === "failed") {
+            logWarn(
+              `exec: completion delivery failed (${outcome.error}); inspect the process result.`,
+            );
+          }
+        });
+      } catch (error) {
+        if (error instanceof SystemEventQueueFullError) {
+          const cancel = subscribeSystemEventQueueCapacity(
+            resolveSystemEventQueueKey(eventSessionKey, agentId),
+            (available) => {
+              cancelCapacityWait = undefined;
+              if (!available) {
+                cancelRetry();
+                return;
+              }
+              void enqueueCompletion();
+            },
           );
+          if (cancel) {
+            cancelCapacityWait = cancel;
+            recordNotifyOnExitRetryCancel(session, cancelRetry);
+          } else {
+            await enqueueCompletion();
+          }
+          return;
         }
-      });
-    } catch (error) {
-      logWarn(
-        `exec: completion was not admitted (${formatErrorMessage(error)}); inspect the process result.`,
-      );
-    }
+        cancelRetry();
+        logWarn(
+          `exec: completion was not admitted (${formatErrorMessage(error)}); inspect the process result.`,
+        );
+      }
+    };
+    await enqueueCompletion();
     return;
   }
   // Subagent results remain available to process poll and the announce owner.
