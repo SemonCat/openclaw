@@ -141,7 +141,7 @@ function bindChannelCallbacks<T extends object>(callbacks: T, consumer: PluginIn
       }),
   });
 }
-type ChannelDeliveryCustody = { deferred: boolean };
+type ChannelDeliveryCustody = { deferred: boolean; dispatchFinished: boolean };
 function bindChannelDelivery<
   T extends {
     delivery: object;
@@ -150,10 +150,10 @@ function bindChannelDelivery<
   },
 >(params: T, consumer?: PluginInstanceConsumer, custody?: ChannelDeliveryCustody): T {
   let replyOptions = params.replyOptions;
+  const source = params.turnAdoptionLifecycle ?? replyOptions?.turnAdoptionLifecycle;
   let adoption: TurnAdoptionLifecycle | undefined;
-  if (consumer && custody && replyOptions?.onQueuedFollowupReplyBatch) {
-    // Queued source delivery outlives dispatch; the queue owns its final release.
-    const source = params.turnAdoptionLifecycle ?? replyOptions.turnAdoptionLifecycle;
+  if (consumer && custody && (source || replyOptions?.onQueuedFollowupReplyBatch)) {
+    // An accepted deferred source can still call the channel after dispatch returns.
     adoption = {
       ...source,
       onAdopted: source?.onAdopted ?? (() => {}),
@@ -169,7 +169,10 @@ function bindChannelDelivery<
           await source?.onSettled?.();
         } finally {
           if (custody.deferred) {
-            consumer.release();
+            custody.deferred = false;
+            if (custody.dispatchFinished) {
+              consumer.release();
+            }
           }
         }
       },
@@ -200,10 +203,11 @@ async function withChannelDeliveryCustody<T, R>(
     undefined,
     generation?.plugins.includes(owner.record) ? generation : owner.registry,
   );
-  const custody: ChannelDeliveryCustody = { deferred: false };
+  const custody: ChannelDeliveryCustody = { deferred: false, dispatchFinished: false };
   try {
     return await dispatch(params, consumer, custody);
   } finally {
+    custody.dispatchFinished = true;
     if (!custody.deferred) {
       consumer?.release();
     }

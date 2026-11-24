@@ -1,5 +1,14 @@
 import { getEventListeners } from "node:events";
 import { describe, expect, it, vi } from "vitest";
+import type { GetReplyOptions } from "../../auto-reply/get-reply-options.types.js";
+import {
+  admitFollowupRunLifecycle,
+  enqueueFollowupRun,
+  scheduleFollowupDrain,
+  type FollowupRun,
+} from "../../auto-reply/reply/queue.js";
+import { createQueueTestRun } from "../../auto-reply/reply/queue.test-helpers.js";
+import { clearFollowupQueue } from "../../auto-reply/reply/queue/state.js";
 import { createReplyDispatcher } from "../../auto-reply/reply/reply-dispatcher.js";
 import { replaceSessionEntrySync } from "../../config/sessions/session-accessor.js";
 import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
@@ -58,7 +67,7 @@ describe("inbound dispatch", () => {
     return {
       owner,
       delivered,
-      dispatch: () =>
+      dispatch: (replyOptions: GetReplyOptions = { onQueuedFollowupReplyBatch: delivered }) =>
         owner.run(() =>
           channel.inbound.dispatch({
             cfg: {},
@@ -66,7 +75,7 @@ describe("inbound dispatch", () => {
             route: { agentId: "main", sessionKey: "agent:main:owned-channel:direct:test" },
             ctxPayload: { Body: "test", CommandAuthorized: false },
             delivery: { deliver: delivered },
-            replyOptions: { onQueuedFollowupReplyBatch: delivered },
+            replyOptions,
           }),
         ),
     };
@@ -96,22 +105,27 @@ describe("inbound dispatch", () => {
     expect(replyOptions.onReplyOperationOwned).toBe(callback);
   });
 
-  it("keeps immediate delivery live after source settlement until dispatch returns", async () => {
-    const { owner, delivered, dispatch } = createOwnedInboundFixture();
-    dispatchRoutedChannelTurn.mockImplementationOnce(async (turn) => {
-      // Immediate execution settles its source before the dispatcher sends its final.
-      await turn.replyOptions?.turnAdoptionLifecycle?.onSettled?.();
-      await turn.delivery.deliver?.({ text: "immediate answer" }, { kind: "final" });
-      return { status: "handled" };
-    });
-    try {
-      await dispatch();
-      expect(delivered).toHaveBeenCalledWith({ text: "immediate answer" }, { kind: "final" });
-      expect(owner.hasRetainedConsumers).toBe(false);
-    } finally {
-      await owner.dispose();
-    }
-  });
+  it.each([false, true])(
+    "keeps dispatch delivery live after source settlement (deferred=%s)",
+    async (deferred) => {
+      const { owner, delivered, dispatch } = createOwnedInboundFixture();
+      dispatchRoutedChannelTurn.mockImplementationOnce(async (turn) => {
+        if (deferred) {
+          turn.replyOptions?.turnAdoptionLifecycle?.onDeferred?.();
+        }
+        await turn.replyOptions?.turnAdoptionLifecycle?.onSettled?.();
+        await turn.delivery.deliver?.({ text: "immediate answer" }, { kind: "final" });
+        return { status: "handled" };
+      });
+      try {
+        await dispatch();
+        expect(delivered).toHaveBeenCalledWith({ text: "immediate answer" }, { kind: "final" });
+        expect(owner.hasRetainedConsumers).toBe(false);
+      } finally {
+        await owner.dispose();
+      }
+    },
+  );
 
   it("keeps queued source callbacks live until queue settlement, then revokes them", async () => {
     const { owner, delivered, dispatch } = createOwnedInboundFixture();
@@ -144,6 +158,75 @@ describe("inbound dispatch", () => {
       settle = undefined;
     } finally {
       await settle?.();
+      await owner.dispose();
+    }
+  });
+
+  it("delivers a queued reply using the source lifecycle without a custom batch sender", async () => {
+    const { owner, delivered, dispatch } = createOwnedInboundFixture();
+    const key = "agent:main:owned-channel:direct:test";
+    const events: string[] = [];
+    const onDeferred = vi.fn();
+    let source: FollowupRun | undefined;
+    let executionError: unknown;
+    dispatchRoutedChannelTurn.mockImplementationOnce(async (turn) => {
+      const options = turn.replyOptions;
+      source = createQueueTestRun(
+        { prompt: "queued question", turnAdoptionLifecycle: options?.turnAdoptionLifecycle },
+        { sessionKey: key },
+      );
+      const execute = async (queued: FollowupRun) => {
+        try {
+          await options?.onQueuedFollowupAdmitted?.();
+          await admitFollowupRunLifecycle(queued);
+          await turn.delivery.deliver?.({ text: "queued answer" }, { kind: "final" });
+          await options?.onQueuedFollowupSettled?.();
+        } catch (error) {
+          executionError = error;
+          throw error;
+        }
+      };
+      const settings = { mode: "followup", debounceMs: 0, cap: 1 } as const;
+      expect(enqueueFollowupRun(key, source, settings, "none", execute, false)).toBe(true);
+      return { status: "handled" };
+    });
+    try {
+      await dispatch({
+        onQueuedFollowupAdmitted: () => {
+          events.push("admitted");
+        },
+        onQueuedFollowupSettled: () => {
+          events.push("presentation settled");
+        },
+        turnAdoptionLifecycle: {
+          admission: "exclusive",
+          onDeferred,
+          onAdopted: () => {
+            events.push("adopted");
+          },
+          onSettled: () => {
+            events.push("source settled");
+          },
+        },
+      });
+      const input = source?.controllerInput;
+      if (!input) {
+        throw new Error("Dispatch did not enqueue the source");
+      }
+      expect(onDeferred).toHaveBeenCalledOnce();
+      scheduleFollowupDrain(key, async () => {
+        throw new Error("The queue did not use the source runner");
+      });
+      await input.settlement.promise;
+      expect(executionError).toBeUndefined();
+      expect(delivered).toHaveBeenCalledExactlyOnceWith(
+        { text: "queued answer" },
+        { kind: "final" },
+      );
+      expect(events).toEqual(["admitted", "adopted", "presentation settled", "source settled"]);
+      expect(owner.hasRetainedConsumers).toBe(false);
+    } finally {
+      clearFollowupQueue(key);
       await owner.dispose();
     }
   });
