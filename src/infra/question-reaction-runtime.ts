@@ -6,6 +6,7 @@ import { registerQuestionChannelDelivery } from "./question-channel-runtime.js";
 // runtime object before any tagged release shipped them; no compat aliases.
 import {
   resolveQuestionOverGateway,
+  resolveSecretQuestionOverGateway,
   type ResolveQuestionOverGatewayParams,
   type ResolveQuestionOverGatewayResult,
 } from "./question-gateway-resolver.js";
@@ -250,6 +251,7 @@ export function createQuestionReactionTargetStore<TIdentity, TMetadata = undefin
 
 export const questionGatewayRuntime = {
   resolveOption: resolveQuestionOverGateway,
+  resolveSecret: resolveSecretQuestionOverGateway,
   reactionEmojis: QUESTION_REACTION_EMOJIS,
   prepareReactionPayloadForDelivery: prepareQuestionReactionPayloadForDelivery,
   readAskUserQuestionId,

@@ -109,6 +109,7 @@ export type SessionEventOptions = {
   deliveryContext?: DeliveryContext;
   abortSignal?: AbortSignal;
   expectedTarget?: SessionEventTarget;
+  retainCapturedLifecycle?: true;
   /** Authorized fresh work may create an absent session; captured completions may not. */
   createIfMissing?: true;
   /** Submitting invocation custody lasts through acceptance only. */

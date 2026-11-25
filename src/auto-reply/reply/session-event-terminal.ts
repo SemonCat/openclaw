@@ -1,12 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { collectErrorGraphCandidates } from "@openclaw/normalization-core/error-coercion";
-import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
+import { asNullableRecord, isRecord } from "@openclaw/normalization-core/record-coerce";
 import {
   buildAgentRunTerminalOutcomeFromLifecycleEvent,
   classifyAgentRunTerminalOutcome,
   mergeAgentRunTerminalOutcome,
   type AgentRunTerminalOutcome,
 } from "../../agents/agent-run-terminal-outcome.js";
+import { FAILOVER_REASONS } from "../../agents/failover/signal.js";
 import {
   AGENT_RUN_SUPERSEDED_STOP_REASON,
   resolveAgentRunErrorLifecycleFields,
@@ -15,6 +16,13 @@ import { isWorkspaceAccessUnavailableError } from "../../agents/workspace-access
 import { formatErrorMessage } from "../../infra/errors.js";
 import type { ReplyOperation } from "../../sessions/session-controller.contracts.js";
 import type { SessionEventOptions, SessionEventOutcome } from "./session-event-contract.js";
+
+export function readSessionEventFailoverReason(data: Record<string, unknown>) {
+  const observation = data.errorObservation;
+  return data.phase === "error" && isRecord(observation)
+    ? FAILOVER_REASONS.find((reason) => reason === observation.failoverReason)
+    : undefined;
+}
 
 /** Reconcile settled controller facts without changing event custody or retry policy. */
 export function resolveSessionEventTerminalOutcome(params: {

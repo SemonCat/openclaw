@@ -393,6 +393,8 @@ Run noninteractive work that survives a Gateway restart on a supported Linux hos
 
 Use `process poll` for on-demand status and bounded waits when no automatic completion wake is available. Avoid rapid status loops; pass a timeout (at most 30000 ms) while waiting for a result the current task needs. If the running result says the command's exit wakes this conversation, end the turn instead of waiting; the exit starts the next turn. New output while it is still running does not wake the session.
 
+A delivered terminal `process poll` result or a `process log` result containing all retained output from a finished command cancels that command's pending completion wake. Running logs and partial log pages leave the wake pending. Preparing a result without delivering or persisting it does not acknowledge the notification.
+
 Send keys (tmux-style):
 
 ```json

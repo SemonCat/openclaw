@@ -375,3 +375,20 @@ it.each([
     }
   },
 );
+
+it("keeps exec guidance in current context without rewriting event history", async () => {
+  const sessionCtx = context("Exec completed (fixture, code 0) :: result", {
+    Provider: "mattermost",
+    InternalTurnSource: "event",
+    InputProvenance: { kind: "internal_system", sourceTool: "exec" },
+  });
+  const envelope = await envelopeFor(sessionCtx, {
+    opts: { sourceReplyDeliveryMode: "message_tool_only" },
+  });
+  expect(envelope.currentInboundContext?.text).toContain(
+    "Assistant text, including progress and final answers, stays private",
+  );
+  expect(envelope.currentInboundContext?.text).toContain("available message or source-reply tool");
+  expect(envelope.transcriptCommandBody).toBe(sessionCtx.Body);
+  expect(envelope.prefixedCommandBody).toBe(sessionCtx.Body);
+});

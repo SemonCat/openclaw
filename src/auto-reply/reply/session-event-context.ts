@@ -18,6 +18,7 @@ import {
   claimSystemEventTurn,
   enqueueRequiredSystemEventEntry,
 } from "../../infra/system-events.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { channelRouteTargetsMatchExact } from "../../plugin-sdk/channel-route.js";
 import { normalizeAccountId } from "../../routing/account-id.js";
 import { normalizeAgentId } from "../../routing/session-key.js";
@@ -27,7 +28,11 @@ import type { DeliveryContext } from "../../utils/delivery-context.types.js";
 import { INTERNAL_MESSAGE_CHANNEL } from "../../utils/message-channel.js";
 import { bindCommandOwnerAuthority } from "../command-owner-authority.js";
 import type { MsgContext } from "../templating.js";
-import type { SessionEventOptions, SessionEventTarget } from "./session-event-contract.js";
+import type {
+  SessionEventOptions,
+  SessionEventReceipt,
+  SessionEventTarget,
+} from "./session-event-contract.js";
 import {
   getSessionEventRuntimeConfig,
   readSessionEventTargetCommandOwner,
@@ -38,6 +43,8 @@ import {
   resolveSessionEventKey,
 } from "./session-event-target.js";
 import { setChannelSourceTurnId } from "./source-turn-id.js";
+
+const log = createSubsystemLogger("session-events");
 
 /** Prepare immutable producer context before the receipt acquires occurrence custody. */
 export function prepareSessionEventInput(text: string, options: SessionEventOptions) {
@@ -154,6 +161,37 @@ export function claimSessionEventOccurrenceInput(params: {
     throw new Error("Session event occurrence no longer available for admission");
   }
   return { occurrence, occurrences, occurrenceId, eventText, ownership };
+}
+
+export function readmitSessionEventOccurrence(
+  claim: ReturnType<typeof claimSessionEventOccurrenceInput>,
+  options: SessionEventOptions,
+  enqueue: (text: string, options: SessionEventOptions) => SessionEventReceipt,
+): { receipt: SessionEventReceipt } | { failure: Error | string } {
+  const { occurrenceId, occurrences, eventText, ownership } = claim;
+  const { agentId, sessionKey } = options;
+  ownership.release();
+  try {
+    return { receipt: enqueue(eventText, { ...options, occurrences }) };
+  } catch (error) {
+    if (!options.preserveOccurrenceOnRejection) {
+      claimSystemEventTurn(
+        resolveSystemEventQueueKey(sessionKey, agentId),
+        occurrences,
+        () => {},
+        agentId,
+      )?.cancel();
+    }
+    const failure = error instanceof Error ? error : String(error);
+    log.error("session event policy readmission rejected", {
+      source: options.source,
+      agentId,
+      sessionKey,
+      eventId: occurrenceId,
+      error: String(failure),
+    });
+    return { failure };
+  }
 }
 
 export function resolveSessionEventExecRequestOwners(

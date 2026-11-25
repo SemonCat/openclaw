@@ -16,6 +16,7 @@ import {
   claimSystemEventTurn,
   consumeSelectedSystemEventEntries as consumeSelected,
   drainSystemEventEntries,
+  enqueueRequiredSystemEventEntry,
   enqueueSystemEvent,
   enqueueSystemEventEntry,
   enqueueSystemEventWithReceipt,
@@ -26,6 +27,7 @@ import {
   resetSystemEventsForTest,
   resolveSystemEventDeliveryContext as resolveDeliveryContext,
   type SystemEvent,
+  subscribeSystemEventWakeCapacity,
 } from "./system-events.js";
 
 const key = "agent:main:test";
@@ -130,6 +132,32 @@ describe("delivery-owned system event selection", () => {
     expect(peekSystemEvents(sessionKey)).toEqual(["Deferred notice"]);
     expect(passiveReceipt()).toBe(true);
     expect(peekSystemEvents(sessionKey)).toEqual([]);
+  });
+
+  it("retires capacity waiters on soft restart while retaining passive queue entries", async () => {
+    const capacitySessionKey = "agent:main:capacity-restart";
+    for (let index = 0; index < 20; index += 1) {
+      expect(
+        enqueueSystemEventEntry(`Passive ${index}`, { sessionKey: capacitySessionKey }),
+      ).not.toBeNull();
+      const wake = expectDefined(
+        enqueueRequiredSystemEventEntry(`Wake ${index}`, {
+          sessionKey: capacitySessionKey,
+        }),
+        "wake",
+      );
+      expect(claimSystemEventTurn(capacitySessionKey, [wake], () => {})).toBeDefined();
+    }
+    const retired = vi.fn();
+    const cancel = subscribeSystemEventWakeCapacity(capacitySessionKey, retired);
+    expect(cancel).toBeTypeOf("function");
+
+    await drainGlobalSingletonLifecycleState("restart");
+
+    expect(retired).toHaveBeenCalledExactlyOnceWith(false);
+    expect(peekSystemEvents(capacitySessionKey)).toEqual(
+      Array.from({ length: 20 }, (_, index) => `Passive ${index}`),
+    );
   });
 
   it("returns only a rejected claim to passive custody and rejects its stale handles", () => {

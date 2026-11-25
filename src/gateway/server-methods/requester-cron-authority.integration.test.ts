@@ -436,7 +436,7 @@ describe("requester continuation persisted automation management", () => {
             delivery: { mode: "none" },
           },
         }),
-      ).rejects.toThrow("This turn can only list, get, update, run, remove, or bind automations");
+      ).rejects.toThrow("Use the Automations page for other actions");
       expect(await fixture.read()).toEqual([]);
     });
   });

@@ -36,6 +36,7 @@ import {
   resolveCommandTurnContext,
 } from "../command-turn-context.js";
 import { resolveEnvelopeFormatOptions } from "../envelope.js";
+import { isExecCompletionTurn } from "../internal-turn-source.js";
 import { buildInboundMediaNoteProjection } from "../media-note.js";
 import { getRequesterProfile } from "../requester-profile.js";
 import type { TemplateContext } from "../templating.js";
@@ -72,6 +73,7 @@ import {
 import { resolveSessionStableReplyMode } from "./session-stable-reply-mode.js";
 import {
   isInternalSourceReplyChannel,
+  resolveSourceReplyDeliveryMode,
   resolveSourceReplyExpectation,
 } from "./source-reply-delivery-mode.js";
 import { shouldApplyStartupContext, buildSessionStartupContextPrelude } from "./startup-context.js";
@@ -139,17 +141,24 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
   const inboundEventKind = promptSessionCtx.InboundEventKind;
   const isInternalPromptChannel = isInternalSourceReplyChannel(promptSessionCtx);
   const sourceReplyDeliveryMode =
-    inboundEventKind === "room_event" && !isInternalPromptChannel
-      ? "message_tool_only"
+    (inboundEventKind === "room_event" || isExecCompletionTurn(promptSessionCtx)) &&
+    !isInternalPromptChannel
+      ? resolveSourceReplyDeliveryMode({
+          cfg,
+          ctx: promptSessionCtx,
+          requested: opts?.sourceReplyDeliveryMode,
+        })
       : isInternalPromptChannel && opts?.sourceReplyDeliveryMode === undefined
         ? "automatic"
         : opts?.sourceReplyDeliveryMode;
   // Internal follow-ups retain session delivery policy in CLI binding facts;
   // their per-turn delivery mode must not rotate a reusable CLI session.
-  const isSyntheticTurn = isSyntheticSourceReplyTurn({
-    inputProvenance: promptSessionCtx.InputProvenance,
-    scheduledAutomation: opts?.scheduledAutomation !== undefined,
-  });
+  const isSyntheticTurn =
+    isExecCompletionTurn(promptSessionCtx) ||
+    isSyntheticSourceReplyTurn({
+      inputProvenance: promptSessionCtx.InputProvenance,
+      scheduledAutomation: opts?.scheduledAutomation !== undefined,
+    });
   const sessionPromptSourceReplyDeliveryMode =
     opts?.sessionPromptSourceReplyDeliveryMode ??
     (isSyntheticTurn && sessionEntry
@@ -526,17 +535,19 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
   }
 
   const deliveryDirective =
-    inboundEventKind === "room_event" ||
-    (inboundEventKind === "user_request" &&
-      sourceReplyDeliveryMode === "message_tool_only" &&
-      promptSessionCtx.SenderIsBot === true &&
-      terminalReplyExpectation === "optional")
-      ? sourceReplyDeliveryMode === "message_tool_only"
-        ? `${ROOM_EVENT_PARTICIPATION_RULE} To respond visibly, use message(action=send); your final text here stays private either way.`
-        : ROOM_EVENT_PARTICIPATION_RULE
-      : inboundEventKind === "user_request" && sourceReplyDeliveryMode === "message_tool_only"
-        ? MESSAGE_TOOL_ONLY_DELIVERY_HINT
-        : undefined;
+    isExecCompletionTurn(promptSessionCtx) && sourceReplyDeliveryMode === "message_tool_only"
+      ? "This is an internal exec completion. Continue processing outstanding work. Assistant text, including progress and final answers, stays private. Only send a useful new result or actionable failure to the original conversation through an available message or source-reply tool; routine or stale acknowledgments need no notification."
+      : inboundEventKind === "room_event" ||
+          (inboundEventKind === "user_request" &&
+            sourceReplyDeliveryMode === "message_tool_only" &&
+            promptSessionCtx.SenderIsBot === true &&
+            terminalReplyExpectation === "optional")
+        ? sourceReplyDeliveryMode === "message_tool_only"
+          ? `${ROOM_EVENT_PARTICIPATION_RULE} To respond visibly, use message(action=send); your final text here stays private either way.`
+          : ROOM_EVENT_PARTICIPATION_RULE
+        : inboundEventKind === "user_request" && sourceReplyDeliveryMode === "message_tool_only"
+          ? MESSAGE_TOOL_ONLY_DELIVERY_HINT
+          : undefined;
 
   // The current event itself is the user turn body; the context block carries
   // only the marker, the room backlog, and the reply-policy directive so no

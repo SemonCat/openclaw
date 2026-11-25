@@ -59,11 +59,7 @@ import {
 
 type MessageSendingHookResult = HookResult<"message_sending">;
 
-const EMPTY_CATALOG = {
-  version: 0,
-  channels: [],
-  getChannel: () => undefined,
-} as const;
+const EMPTY_CATALOG = { version: 0, channels: [], getChannel: () => undefined } as const;
 
 beforeEach(() => {
   stubMessageSecrets();
@@ -497,11 +493,7 @@ describe("message tool terminal source actions", () => {
     payload?: Record<string, unknown>;
     completes: boolean;
   }>([
-    {
-      name: "explicit terminal reaction",
-      args: { messageId: "inbound-1", final: true },
-      completes: true,
-    },
+    { name: "explicit reaction", args: { messageId: "inbound-1", final: true }, completes: true },
     { name: "implicit current-message reaction", args: { final: true }, completes: true },
     {
       name: "normalized current conversation",
@@ -542,11 +534,7 @@ describe("message tool terminal source actions", () => {
     },
     { name: "blank reaction", args: { final: true, emoji: "  " }, completes: false },
     { name: "missing reaction", args: { final: true, emoji: undefined }, completes: false },
-    {
-      name: "another message",
-      args: { messageId: "other-message", final: true },
-      completes: false,
-    },
+    { name: "other message", args: { messageId: "other-message", final: true }, completes: false },
     { name: "another conversation", args: { target: "C87654321", final: true }, completes: false },
     { name: "failed reaction", args: { final: true }, payload: { ok: false }, completes: false },
     {

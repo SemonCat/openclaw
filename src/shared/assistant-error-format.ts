@@ -46,6 +46,10 @@ const PROVIDER_PRECAUTION_NOTICE =
 // Older transcripts retain only the error code, so this copy is a live producer too.
 const PROVIDER_LEGACY_MISALIGNMENT_NOTICE =
   "The provider stopped this request as a safety precaution (misalignment).";
+const PROVIDER_CYBER_REFUSAL_NOTICE =
+  "The AI provider refused this request because it flagged possible cybersecurity risk (cyber_policy). Review the request and the provider's access requirements before continuing. Some actions may have completed; check their results.";
+const PROVIDER_CONTENT_FILTER_NOTICE =
+  "The AI provider stopped this response because of its content filter (content_filter). Review the request before trying again.";
 const PROVIDER_REFUSAL_NOTICE_RE =
   /^The provider refused this request(?: \(category: [a-zA-Z0-9_-]{1,64}\))?\. Revise the request and try again\.$/u;
 
@@ -54,6 +58,8 @@ export function isProviderRefusalNoticeText(text: string): boolean {
   return (
     text === PROVIDER_PRECAUTION_NOTICE ||
     text === PROVIDER_LEGACY_MISALIGNMENT_NOTICE ||
+    text === PROVIDER_CYBER_REFUSAL_NOTICE ||
+    text === PROVIDER_CONTENT_FILTER_NOTICE ||
     PROVIDER_REFUSAL_NOTICE_RE.test(text)
   );
 }
@@ -61,21 +67,41 @@ export function isProviderRefusalNoticeText(text: string): boolean {
 export function formatProviderRefusalText(message: {
   diagnostics?: unknown;
   errorCode?: unknown;
+  errorMessage?: unknown;
 }): string | undefined {
-  const refusal = Array.isArray(message.diagnostics)
-    ? message.diagnostics.find(
-        (diagnostic) => asOptionalRecord(diagnostic)?.type === "provider_refusal",
-      )
-    : undefined;
+  const diagnostics = Array.isArray(message.diagnostics) ? message.diagnostics : [];
+  const refusal = diagnostics.find(
+    (diagnostic) => asOptionalRecord(diagnostic)?.type === "provider_refusal",
+  );
+  const category = asOptionalRecord(asOptionalRecord(refusal)?.details)?.category;
+  const safeCategory =
+    typeof category === "string" && /^[a-z0-9_-]{1,64}$/i.test(category) ? category : undefined;
+  if (safeCategory === "cyber" || (!refusal && message.errorCode === "cyber_policy")) {
+    return PROVIDER_CYBER_REFUSAL_NOTICE;
+  }
+  if (
+    !refusal &&
+    (message.errorCode === "content_filter" ||
+      diagnostics.some((diagnostic) => {
+        const entry = asOptionalRecord(diagnostic);
+        return (
+          entry?.type === "openai_responses_terminal" &&
+          asOptionalRecord(entry.details)?.incompleteReason === "content_filter"
+        );
+      }) ||
+      (typeof message.errorMessage === "string" &&
+        /^Provider (?:incomplete_reason|finish_reason): content_filter$/.test(
+          message.errorMessage.trim(),
+        )))
+  ) {
+    return PROVIDER_CONTENT_FILTER_NOTICE;
+  }
   if (!refusal) {
     // Older transcripts retain the code but have no review findings or continuation state.
     return message.errorCode === "misalignment_policy_violation"
       ? PROVIDER_LEGACY_MISALIGNMENT_NOTICE
       : undefined;
   }
-  const category = asOptionalRecord(asOptionalRecord(refusal)?.details)?.category;
-  const safeCategory =
-    typeof category === "string" && /^[a-z0-9_-]{1,64}$/i.test(category) ? category : undefined;
   if (safeCategory === "misalignment") {
     return PROVIDER_PRECAUTION_NOTICE;
   }

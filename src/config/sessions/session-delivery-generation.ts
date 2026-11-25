@@ -683,9 +683,16 @@ const chatFacts = (chat: ChatRef, options: ChatLeaseOptions = {}): LeaseFacts =>
   sessionKey: chat.sessionKey,
   env: options.env,
   ...(options.absent ? { sessionId: null } : {}),
+  ...(options.lifecycle
+    ? { exact: "lifecycle" as const, lifecycleRevision: options.lifecycle.lifecycleRevision }
+    : {}),
 });
 
-type ChatLeaseOptions = { absent?: true; env?: NodeJS.ProcessEnv };
+type ChatLeaseOptions = {
+  absent?: true;
+  env?: NodeJS.ProcessEnv;
+  lifecycle?: Pick<SessionGenerationEntry, "lifecycleRevision">;
+};
 
 /**
  * Follows a chat by key to its current transcript. Session lifecycle owners compose it with

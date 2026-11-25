@@ -17,6 +17,7 @@ import {
   onBackgroundProcessesChanged,
   prepareSessionPoll,
   recordNotifyOnExitRemoval,
+  recordNotifyOnExitRetryCancel,
   tail,
 } from "./bash-process-registry.js";
 import { createProcessSessionFixture } from "./bash-process-registry.test-helpers.js";
@@ -348,7 +349,7 @@ it("resets its own registry after another module instance replaces the global te
   }
 });
 
-it("expires by completion-relative deadlines without retiring captured poll or notification receipts", () => {
+it("expires pending notification retries without retiring accepted notification receipts", () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-07-09T00:00:00Z"));
   const long = makeSession({ id: "long", cleanupMs: 4 * 60 * 60 * 1000 });
@@ -364,7 +365,9 @@ it("expires by completion-relative deadlines without retiring captured poll or n
   const endedAt = short.endedAt;
   const expiresAt = short.expiresAt;
   const remove = vi.fn(() => true);
+  const cancelRetry = vi.fn();
   recordNotifyOnExitRemoval(short, remove);
+  recordNotifyOnExitRetryCancel(short, cancelRetry);
   const delivery = prepareSessionPoll(short, {});
   expect(delivery.output).toBe("retained poll output");
   expect(long.expiresAt! - long.endedAt!).toBe(3 * 60 * 60 * 1000);
@@ -381,6 +384,7 @@ it("expires by completion-relative deadlines without retiring captured poll or n
     pendingPollDelivery: { output: "retained poll output" },
   });
   expect(remove).not.toHaveBeenCalled();
+  expect(cancelRetry).toHaveBeenCalledOnce();
   delivery.acknowledge();
   acknowledgeNotifyOnExit(short);
   expect(remove).toHaveBeenCalledOnce();
@@ -414,3 +418,29 @@ it.each(["delete", "scope", "reset"] as const)(
     expect(vi.getTimerCount()).toBe(0);
   },
 );
+
+it("cancels only pending notification retries when finished-count retention evicts a record", () => {
+  const oldest = makeSession({
+    id: "oldest-retry",
+    cleanupMs: 3 * 60 * 60 * 1000,
+    backgrounded: true,
+  });
+  markExited(oldest, 0, null, "completed");
+  const cancelRetry = vi.fn();
+  const removeAcceptedReceipt = vi.fn(() => true);
+  recordNotifyOnExitRetryCancel(oldest, cancelRetry);
+  recordNotifyOnExitRemoval(oldest, removeAcceptedReceipt);
+
+  for (let index = 0; index < 50; index += 1) {
+    const session = makeSession({
+      id: `retained-${index}`,
+      cleanupMs: 3 * 60 * 60 * 1000,
+      backgrounded: true,
+    });
+    markExited(session, 0, null, "completed");
+  }
+
+  expect(getFinishedSession(oldest.id)).toBeUndefined();
+  expect(cancelRetry).toHaveBeenCalledOnce();
+  expect(removeAcceptedReceipt).not.toHaveBeenCalled();
+});

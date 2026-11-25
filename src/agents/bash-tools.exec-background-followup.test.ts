@@ -11,6 +11,7 @@ import { setRuntimeConfigSnapshot } from "../config/runtime-snapshot.js";
 import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
 import {
   loadSessionEntry,
+  loadTranscriptEvents,
   readSessionTranscriptMessageEvents,
   replaceSessionEntry,
   upsertSessionEntryCore,
@@ -705,50 +706,56 @@ test("wakes a dashboard conversation on silent success, with exit, duration, a b
   );
 });
 
-test("wakes the same conversation after its session id rotates while the command runs", async ({
-  signal,
-}) => {
-  const sessionKey = "agent:main:dashboard:rotated-waiter";
-  await seedOrigin(sessionKey);
-  const release = path.join(state.workspaceDir, "release-rotated-waiter");
-  const started = runningSession(
-    (
-      await backgroundExec(sessionKey, { agentId: "main" })(
-        "rotated-waiter",
-        waitForRelease(release),
-      )
-    ).details,
-  );
-  // Compaction installs a new physical session id and keeps the lifecycle revision.
-  const rotated = await upsertSessionEntryCore(
-    { agentId: "main", sessionKey },
-    { sessionId: "rotated-session" },
-  );
-  expect(rotated).toMatchObject({ sessionId: "rotated-session", lifecycleRevision: "original" });
-  await fs.writeFile(release, "release");
-  await withinTest(waitForExecScope(sessionKey), signal);
-  await completion(signal);
-  const [prompt] = expectDefined(model.mock.calls.at(-1), "rotated wake turn");
-  expect(prompt.sessionId).toBe("rotated-session");
-  expect(prompt.prompt).toContain(`Exec completed (${started.sessionId.slice(0, 8)}`);
-});
-
-test("wakes a reset conversation by its key", async ({ signal }) => {
-  const sessionKey = "agent:main:dashboard:reset-waiter";
-  await seedOrigin(sessionKey);
-  const release = path.join(state.workspaceDir, "release-reset-waiter");
-  runningSession(
-    (await backgroundExec(sessionKey, { agentId: "main" })("reset-waiter", waitForRelease(release)))
-      .details,
-  );
-  // A reset keeps the transcript id and starts a new lifecycle; the wake follows the key.
-  await upsertSessionEntryCore({ agentId: "main", sessionKey }, { lifecycleRevision: "reset" });
-  const wakes = vi.mocked(sessionEvents.enqueueSessionEventForHost);
-  const calls = wakes.mock.calls.length;
-  await fs.writeFile(release, "release");
-  await withinTest(waitForExecScope(sessionKey), signal);
-  await vi.waitFor(() => expect(wakes.mock.calls.length).toBe(calls + 1));
-});
+test.for([
+  { change: "physical rotation", patch: { sessionId: "rotated-session" }, wake: true },
+  { change: "conversation reset", patch: { lifecycleRevision: "reset" }, wake: false },
+])(
+  "binds an exec completion to its conversation after $change",
+  async ({ patch, wake }, { signal }) => {
+    const sessionKey = `agent:main:dashboard:completion-${wake ? "rotation" : "reset"}`;
+    const sessionId = sessionKey.replaceAll(":", "-");
+    const scope = { agentId: "main", sessionKey };
+    await seedOrigin(sessionKey);
+    const release = path.join(state.workspaceDir, "release-completion");
+    const started = runningSession(
+      (await backgroundExec(sessionKey, { agentId: "main" })("completion", waitForRelease(release)))
+        .details,
+    );
+    expect(await upsertSessionEntryCore(scope, patch)).toMatchObject({
+      sessionId: wake ? "rotated-session" : sessionId,
+      lifecycleRevision: wake ? "original" : "reset",
+    });
+    await fs.writeFile(release, "release");
+    await withinTest(waitForExecScope(sessionKey), signal);
+    if (wake) {
+      await completion(signal);
+      const [prompt] = expectDefined(model.mock.calls.at(-1), "rotated wake turn");
+      expect(prompt.sessionId).toBe("rotated-session");
+      expect(prompt.prompt).toContain(`Exec completed (${started.sessionId.slice(0, 8)}`);
+      return;
+    }
+    const transcript = await loadTranscriptEvents({ ...scope, sessionId });
+    expect(transcript.at(-1)).toMatchObject({
+      type: "custom_message",
+      customType: "run-failed-before-reply",
+      content: `Background command result withheld (${started.sessionId}, code 0): the conversation was reset, rewound or moved to a new session after the command started. Its output stays in process log.`,
+      display: true,
+      excludeFromContext: true,
+      details: { processId: started.sessionId },
+    });
+    expect(receipts).toHaveLength(0);
+    expect(model).not.toHaveBeenCalled();
+    const result = await createProcessTool({ scopeKey: sessionKey }).execute("reset-result", {
+      action: "poll",
+      sessionId: started.sessionId,
+    });
+    expect(result.details).toMatchObject({
+      status: "completed",
+      exitCode: 0,
+      aggregated: "WAITER_DONE",
+    });
+  },
+);
 
 test("does not promise a hidden subagent without sessions_yield an exit wake", async ({
   signal,

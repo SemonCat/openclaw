@@ -364,6 +364,7 @@ export {
 
 export type EmbeddedAgentParams = Pick<
   RunEmbeddedAgentInternalParams,
+  | "canRecoverExecCompletionDelivery"
   | "currentInboundContext"
   | "onDeferredLifecycleOwner"
   | "onCompactionAccounting"

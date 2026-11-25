@@ -27,7 +27,10 @@ import {
   withSystemAgentTemplateGateway,
 } from "../../system-agent/template-gateway.js";
 import { createSystemAgentTranscriptStore } from "../../system-agent/transcript-store.js";
-import type { AgentRuntimeDelegatedAuthority } from "../agent-runtime-identity-token.js";
+import type {
+  AgentRuntimeDelegatedAuthority,
+  AgentRuntimeIdentity,
+} from "../agent-runtime-identity-token.js";
 import { ApprovalObserverClosedError } from "../exec-approval-lifecycle.js";
 import { sameWorkerSessionTurnClaim } from "../worker-environments/placement-record.js";
 import {
@@ -123,6 +126,7 @@ export async function prepareDelegatedSystemAgentApproval(params: {
   sessions: Map<string, GatewaySystemAgentSession>;
   session: GatewaySystemAgentSession;
   sessionId: string;
+  trustedAgentRuntime?: AgentRuntimeIdentity;
   delegation: {
     agentId?: string;
     sessionKey?: string;
@@ -134,17 +138,22 @@ export async function prepareDelegatedSystemAgentApproval(params: {
 }): Promise<DelegatedProposalResolver> {
   const templateGateway = getSystemAgentTemplateGateway();
   const callerIdentity = getGatewayToolCallerIdentity();
+  // In-process callers retain their exact fences; only wire calls need the verified identity.
+  const trustedAgentRuntime = callerIdentity ? undefined : params.trustedAgentRuntime;
   const approvalAuthority =
     callerIdentity?.approvalAuthority ??
     (callerIdentity?.operationalRunInstance
       ? getActiveAgentRunDelegatedAuthority(callerIdentity.operationalRunInstance)
-      : undefined);
+      : undefined) ??
+    trustedAgentRuntime?.delegatedAuthority;
   if (!approvalAuthority) {
     throw new Error("delegated OpenClaw approval requires an active run authority");
   }
-  const runtimeApprovalAuthority: AgentRuntimeDelegatedAuthority = callerIdentity?.workerTurnClaim
-    ? { kind: "worker", ...approvalAuthority, turnClaim: callerIdentity.workerTurnClaim }
-    : { kind: "local", ...approvalAuthority };
+  const runtimeApprovalAuthority: AgentRuntimeDelegatedAuthority =
+    trustedAgentRuntime?.delegatedAuthority ??
+    (callerIdentity?.workerTurnClaim
+      ? { kind: "worker", ...approvalAuthority, turnClaim: callerIdentity.workerTurnClaim }
+      : { kind: "local", ...approvalAuthority });
   const isAuthorityActive = () => {
     if (
       !validateAgentRunDelegatedAuthority(approvalAuthority) ||
@@ -155,17 +164,17 @@ export async function prepareDelegatedSystemAgentApproval(params: {
     ) {
       return false;
     }
-    return (
-      runtimeApprovalAuthority.kind === "local" ||
-      (callerIdentity !== undefined &&
-        params.context.validateAgentRuntimeApprovalAuthority?.({
-          kind: "agentRuntime",
-          agentId: callerIdentity.agentId,
-          sessionKey: callerIdentity.sessionKey,
-          operationalRunInstance: runtimeApprovalAuthority.operationalRunInstance,
-          delegatedAuthority: runtimeApprovalAuthority,
-        }) === true)
-    );
+    return trustedAgentRuntime
+      ? params.context.validateAgentRuntimeApprovalAuthority?.(trustedAgentRuntime) === true
+      : runtimeApprovalAuthority.kind === "local" ||
+          (callerIdentity !== undefined &&
+            params.context.validateAgentRuntimeApprovalAuthority?.({
+              kind: "agentRuntime",
+              agentId: callerIdentity.agentId,
+              sessionKey: callerIdentity.sessionKey,
+              operationalRunInstance: runtimeApprovalAuthority.operationalRunInstance,
+              delegatedAuthority: runtimeApprovalAuthority,
+            }) === true);
   };
   const assertApprovalCurrent = (cancelled = false) => {
     if (cancelled || params.sessions.get(params.sessionId) !== params.session) {
@@ -177,7 +186,7 @@ export async function prepareDelegatedSystemAgentApproval(params: {
   const manager = params.context.systemAgentApprovalManager;
   assertApprovalCurrent(!isAuthorityActive());
   await reconcileSystemAgentApproval(params.session, manager, runtimeApprovalAuthority);
-  assertApprovalCurrent();
+  assertApprovalCurrent(!isAuthorityActive());
 
   return async function resolveProposal(
     proposal: Parameters<DelegatedProposalResolver>[0],
@@ -196,7 +205,7 @@ export async function prepareDelegatedSystemAgentApproval(params: {
       }
     };
     return await withProposalFailureCleanup(async (): ReturnType<DelegatedProposalResolver> => {
-      assertApprovalCurrent(callerIdentity?.approvalSignals?.some((signal) => signal.aborted));
+      assertApprovalCurrent(!isAuthorityActive());
       if (params.session.pendingApproval) {
         const pending = await reconcileSystemAgentApproval(
           params.session,
@@ -211,16 +220,19 @@ export async function prepareDelegatedSystemAgentApproval(params: {
       const applyDecision = async (
         decision: ExecApprovalDecision | null,
         terminalStatus?: "expired" | "cancelled",
+        assertAutomaticGrantCurrent?: () => void,
       ) => {
         return await withSystemAgentTemplateGateway(templateGateway, () =>
           params.session.engine.resolveOperatorApproval(
             decision,
             proposal.hash,
             // A reload or worker removal after approval applies to the next request; this approved apply finishes.
-            () =>
+            () => {
               assertApprovalCurrent(
                 callerIdentity?.approvalSignals?.some((signal) => signal.aborted),
-              ),
+              );
+              assertAutomaticGrantCurrent?.();
+            },
             terminalStatus,
           ),
         );
@@ -275,7 +287,10 @@ export async function prepareDelegatedSystemAgentApproval(params: {
         }
       }
       if (automatic) {
-        const reply = await applyDecision("allow-once");
+        const reply = await applyDecision("allow-once", undefined, () => {
+          assertApprovalCurrent(!isAuthorityActive());
+          callerIdentity?.assertAutoApproveChangesCurrent?.();
+        });
         if (!reply) {
           throw new Error("OpenClaw change is no longer pending. Retry the request.");
         }
@@ -302,7 +317,10 @@ export async function prepareDelegatedSystemAgentApproval(params: {
         turnSourceTo: params.delegation.turnSourceTo ?? null,
         turnSourceAccountId: params.delegation.turnSourceAccountId ?? null,
         turnSourceThreadId: params.delegation.turnSourceThreadId ?? null,
-        runId: callerIdentity?.operationalRunInstance?.runId ?? null,
+        runId:
+          callerIdentity?.operationalRunInstance?.runId ??
+          trustedAgentRuntime?.operationalRunInstance.runId ??
+          null,
       };
       const record = manager.create(
         request,
@@ -332,6 +350,7 @@ export async function prepareDelegatedSystemAgentApproval(params: {
         record.approvalSignals = callerIdentity.approvalSignals;
       }
       await manager.register(record, SYSTEM_AGENT_APPROVAL_TIMEOUT_MS);
+      assertApprovalCurrent(!isAuthorityActive());
       const requestEvent = buildRequestedApprovalEvent(record, "system-agent");
       const publishApplicationResult = (
         decision: ExecApprovalDecision,

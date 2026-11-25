@@ -33,6 +33,10 @@ type FastModeState = {
   fastAutoOnSeconds: number;
 };
 
+export function isMagpieCodexModel(provider: string, modelId: string): boolean {
+  return provider === "magpie" && modelId.startsWith("codex/");
+}
+
 export function resolveFastModeState(params: {
   cfg: OpenClawConfig | undefined;
   provider: string;
@@ -79,7 +83,8 @@ export function resolveFastModeState(params: {
           ),
         )
       : undefined;
-  const requestMode = mode ?? (tier ? undefined : false);
+  const requestMode =
+    mode ?? (tier || isMagpieCodexModel(params.provider, params.model) ? undefined : false);
   if (mode === undefined && tier) {
     mode = tier === "ultrafast" ? "ultrafast" : tier === "priority";
     source = "config";

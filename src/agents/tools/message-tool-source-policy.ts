@@ -52,6 +52,14 @@ const SOURCE_REPLY_ONLY_ARG_NAMES = new Set([
   "final",
 ]);
 
+export function consumeSourceReplyFinalControl(
+  params: Record<string, unknown>,
+): boolean | undefined {
+  const sourceReplyFinal = typeof params.final === "boolean" ? params.final : undefined;
+  delete params.final;
+  return sourceReplyFinal;
+}
+
 export function enforceSourceReplyOnlyTextDirectives(args: Record<string, unknown>): void {
   // Preserve Markdown indentation when checking sanitizer-assembled reply/audio directives.
   const text = readToolStringParam(args, "message", { trim: false });

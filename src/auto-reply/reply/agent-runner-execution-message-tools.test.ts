@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { createDeferred } from "../../../test/helpers/promise.js";
+import type { SessionEntry } from "../../config/sessions/types.js";
 import { SqliteWorkerError } from "../../infra/sqlite-worker-contract.js";
 import type { TemplateContext } from "../templating.js";
 import {
@@ -219,4 +220,19 @@ it("keeps progress callbacks active after message-tool-only reads", async () => 
   expect(onCommandOutput).toHaveBeenCalledWith(
     expect.objectContaining({ output: "failed command output", status: "failed" }),
   );
+});
+
+it("rechecks the current session send policy for exec delivery recovery", async () => {
+  let entry: SessionEntry = { sessionId: "policy-recheck", updatedAt: 1 };
+  state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+    expect(params.canRecoverExecCompletionDelivery?.()).toBe(true);
+    entry = { ...entry, sendPolicy: "deny" };
+    expect(params.canRecoverExecCompletionDelivery?.()).toBe(false);
+    return { payloads: [], meta: {} };
+  });
+  await executeAgentTurn({
+    ...createMinimalRunAgentTurnParams(),
+    getActiveSessionEntry: () => entry,
+  });
+  expect(state.runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
 });

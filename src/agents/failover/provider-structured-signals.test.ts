@@ -63,6 +63,69 @@ describe("provider failover hook structured signals", () => {
 
   it.each([
     [
+      { errorCode: "misalignment_policy_violation" },
+      "The provider stopped this request as a safety precaution (misalignment).",
+    ],
+    [
+      { errorCode: "cyber_policy" },
+      "The AI provider refused this request because it flagged possible cybersecurity risk (cyber_policy). Review the request and the provider's access requirements before continuing. Some actions may have completed; check their results.",
+    ],
+    [
+      { errorCode: "content_filter" },
+      "The AI provider stopped this response because of its content filter (content_filter). Review the request before trying again.",
+    ],
+    [
+      {
+        diagnostics: [
+          {
+            type: "openai_responses_terminal",
+            timestamp: 0,
+            details: { eventType: "response.incomplete", incompleteReason: "content_filter" },
+          },
+        ],
+      },
+      "The AI provider stopped this response because of its content filter (content_filter). Review the request before trying again.",
+    ],
+  ] satisfies [Fields, string][])(
+    "keeps saved or structured refusal copy private: %j",
+    (fields, expected) => {
+      expectSafeCopy(fields, expected);
+    },
+  );
+
+  it("preserves specific refusal guidance over a terminal content filter", () => {
+    expectSafeCopy(
+      {
+        errorCode: "content_filter",
+        diagnostics: [
+          { type: "provider_refusal", timestamp: 0, details: { category: "misalignment" } },
+          {
+            type: "openai_responses_terminal",
+            timestamp: 0,
+            details: { incompleteReason: "content_filter" },
+          },
+        ],
+      },
+      "Chat stopped as a precaution. Review the findings in chat before continuing.",
+    );
+  });
+
+  it.each(["incomplete_reason", "finish_reason"])(
+    "explains an exact terminal %s content filter without classifying a policy mention",
+    (reason) => {
+      expectSafeCopy(
+        { errorMessage: `Provider ${reason}: content_filter` },
+        "The AI provider stopped this response because of its content filter (content_filter). Review the request before trying again.",
+      );
+      expectSafeCopy(
+        { errorMessage: "PRIVATE_PROVIDER_DETAIL mentions content_filter" },
+        "⚠️ OpenClaw couldn't finish this reply. For details, open Settings → Logs in the OpenClaw app or run `openclaw logs --follow` in your terminal.",
+      );
+    },
+  );
+
+  it.each([
+    [
       {
         errorMessage: "This request was blocked by our safety systems.",
         errorCode: "misalignment_policy_violation",

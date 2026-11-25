@@ -144,6 +144,9 @@ export type InternalCodingToolsOptions = OpenClawCodingToolsOptions & {
   /** Describe prospective GitHub actions before policy filtering; never executable. */
   githubPublicationPreview?: true;
   assertInvocationCurrent?: () => void;
+  /** Host recovery can narrow an existing delivery tool to the captured source. */
+  sourceReplyOnly?: true;
+  sourceReplyDeliveryAllowed?: () => boolean;
   /** Live harness-owned local execution, independent of the Gateway tool catalog. */
   nativeHarnessExecution?: true;
   /** Host-recorded handoff to a caller whose additional execution policy is unknown. */

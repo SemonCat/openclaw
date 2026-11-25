@@ -48,6 +48,11 @@ it.each([
     { diagnostics: [{ type: "provider_refusal", details: { category: "bio" } }] },
   ],
   ["uncategorised refusal", { diagnostics: [{ type: "provider_refusal", details: {} }] }],
+  [
+    "cyber refusal",
+    { diagnostics: [{ type: "provider_refusal", details: { category: "cyber" } }] },
+  ],
+  ["terminal content filter", { errorCode: "content_filter" }],
 ])("recognizes the copy produced for a %s", (_label, message) => {
   const copy = formatRefusal(message);
   expect(copy).toBeTruthy();

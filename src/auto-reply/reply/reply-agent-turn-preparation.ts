@@ -32,11 +32,13 @@ import {
   bindCommandOwnerAuthority,
   captureCommandOwnerAssertion,
 } from "../command-owner-authority.js";
-import { markReplyPayloadForSourceSuppressionDelivery } from "../reply-payload.js";
 import { normalizeVerboseLevel } from "../thinking.js";
 import type { ReplyPayload } from "../types.js";
 import { resolveRunAfterAutoFallbackPrimaryProbeRecheck } from "./agent-runner-auto-fallback.js";
-import { buildPreflightCompactionFailureText } from "./agent-runner-failure-reply.js";
+import {
+  buildPreflightCompactionFailureText,
+  markAgentRunFailureReplyPayload,
+} from "./agent-runner-failure-reply.js";
 import { runMemoryFlushIfNeeded, runSessionCompactionIfNeeded } from "./agent-runner-memory.js";
 import { resolveQueuedReplyExecutionConfig } from "./agent-runner-utils.js";
 import {
@@ -629,17 +631,15 @@ export async function prepareReplyAgentTurn<TConfigured>(
         }
         refreshTurnSessionState(activeEntry, preflightEntry);
         turn.preflightError = toErrorObject(error, "Reply preparation failed");
-        const admittedVerboseLevel =
-          turn.queued.run.verboseLevelOverride ??
-          session.current()?.verboseLevel ??
-          turn.queued.run.verboseLevel;
+        const { verboseLevelOverride: override, verboseLevel } = turn.queued.run;
+        const admittedVerboseLevel = override ?? session.current()?.verboseLevel ?? verboseLevel;
         const text =
           renderAgentHarnessPreflightUserMessage(error) ??
           buildPreflightCompactionFailureText(formatErrorMessage(error), {
             includeDetails: admittedVerboseLevel === "on" || admittedVerboseLevel === "full",
           });
         if (text) {
-          turn.preflightFailurePayload = markReplyPayloadForSourceSuppressionDelivery({ text });
+          turn.preflightFailurePayload = markAgentRunFailureReplyPayload({ text });
         }
       }
       if (

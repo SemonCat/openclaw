@@ -67,6 +67,7 @@ import type {
 import { agentEngineInput, openAgentEngineStore } from "./openclaw-agent-db-engine.js";
 import {
   assertOpenClawAgentDatabaseIdentity,
+  isOpenClawAgentDatabasePathCurrent,
   registerOpenClawAgentDatabaseIdentity,
 } from "./openclaw-agent-db-identity.js";
 import { readAgentDatabaseLeaseProvenance } from "./openclaw-agent-db-lease-provenance.js";
@@ -190,6 +191,9 @@ function* openOpenClawAgentDatabaseSteps(
     ? undefined
     : (repairAdmission?.integrityCheck ??
       getOpenClawDatabaseMaintenanceScope()?.sqliteIntegrityCheck);
+  const repairIntegrityRequired =
+    integrityCheck === "full" ||
+    (integrityCheck !== undefined && Boolean(repairAdmission?.integrityTables?.length));
   if (engineInput) {
     assertEngineStoreExecutionAllowed();
   }
@@ -223,6 +227,30 @@ function* openOpenClawAgentDatabaseSteps(
     }
     if (pending?.workerPrepared) {
       adoptOpenClawAgentDatabaseSchema(opened, true, true);
+    }
+    if (repairIntegrityRequired && !isPostgresSqlConnection(opened.db)) {
+      try {
+        yield* agentDatabaseIntegrityBeforeMutationSteps(opened.db, agentId, pathname, {
+          integrityCheck: integrityCheck ?? "quick",
+          integrityTables: repairAdmission?.integrityTables,
+        });
+        assertCurrent(opened);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          isTerminalSqliteIntegrityError(error) &&
+          cache.databases.get(pathname) === opened &&
+          isOpenClawAgentDatabasePathCurrent(opened)
+        ) {
+          cache.failures.set(pathname, error);
+          try {
+            recordOpenClawAgentDatabaseOpenFailure(pathname, error);
+          } catch {
+            // Failed cleanup leaves the already-latched handle unavailable.
+          }
+        }
+        throw error;
+      }
     }
     return opened;
   }
@@ -415,7 +443,7 @@ function* openOpenClawAgentDatabaseSteps(
         if (diagnostics.integrityGateReason === "revoked") {
           isValidatedReopen = false;
           reusedSchema = false;
-        } else if (reuseIntegrity) {
+        } else if (reuseIntegrity && !repairIntegrityRequired) {
           // Path admission can precede replacement detection; borrow only this native file's proof.
           verification = readSqliteDatabaseIntegrityVerification(db);
         }
@@ -424,7 +452,7 @@ function* openOpenClawAgentDatabaseSteps(
           agentId,
           pathname,
           {
-            runtimeAdmission: !preparedLease?.startupIntegrityRequired,
+            runtimeAdmission: !preparedLease?.startupIntegrityRequired && !repairIntegrityRequired,
             diagnostics,
             verification,
             reuseRuntimeIntegrity:

@@ -227,7 +227,7 @@ function resolveCronCompletionWebhook(delivery: CronJob["delivery"]): string | u
   return normalizeHttpWebhookUrl(delivery?.completionDestination?.to) ?? undefined;
 }
 
-function appendCronFailureAlertDetails(
+function appendCronFailureRunStarted(
   message: string,
   runAtMs: number | undefined,
   config: OpenClawConfig,
@@ -488,7 +488,7 @@ async function sendGatewayCronFailureAlertUnderAdmission(
     const sessionKey = resolveCronDeliverySessionKey(params.job);
     const payload = {
       ...params.payload,
-      text: appendCronFailureAlertDetails(params.payload.text ?? "", params.runAtMs, runtimeConfig),
+      text: appendCronFailureRunStarted(params.payload.text ?? "", params.runAtMs, runtimeConfig),
     };
     // Release Gateway admission on deadline even when a transport ignores abort.
     const result = await withTimeout(

@@ -37,6 +37,8 @@ import {
 } from "./attempt-sessions-yield.js";
 import { waitForEmbeddedAbortSettle } from "./attempt-subscription-cleanup.js";
 import type { createChatGPTV2CompactionBoundary } from "./chatgpt-v2-compaction.js";
+import { projectUndeliveredExecCompletion } from "./exec-completion-delivery-context.js";
+import type { EmbeddedRunAttemptInternalParams } from "./internal-params.js";
 import { wrapStreamFnWithMessageTransform } from "./message-transform-stream-wrapper.js";
 import { isMidTurnPrecheckSignal, type MidTurnPrecheckRequest } from "./midturn-precheck.js";
 import type { RuntimeContextCustomMessage } from "./runtime-context-prompt.js";
@@ -65,7 +67,7 @@ type TrajectoryRecorder = Awaited<ReturnType<typeof createTrajectoryRuntimeRecor
 
 export async function submitEmbeddedAttemptPrompt(input: {
   attempt: Pick<
-    EmbeddedRunAttemptParams,
+    EmbeddedRunAttemptInternalParams,
     | "promptCacheKey"
     | "sessionId"
     | "sessionKey"
@@ -74,6 +76,7 @@ export async function submitEmbeddedAttemptPrompt(input: {
     | "userTurnTranscriptRecorder"
     | "inputAlreadyDelivered"
     | "abortSignal"
+    | "execCompletionDeliveryRecovery"
   >;
   registration?: ActiveEmbeddedRunAttachment;
   activeSession: PromptSubmissionSession;
@@ -261,7 +264,10 @@ export async function submitEmbeddedAttemptPrompt(input: {
           recordAggregateTruncation(attempt);
         }
         // Bind measured pressure to the final ID-normalized provider context.
-        return input.normalizeToolCallIds?.(providerMessages, model) ?? providerMessages;
+        return projectUndeliveredExecCompletion(
+          input.normalizeToolCallIds?.(providerMessages, model) ?? providerMessages,
+          attempt.execCompletionDeliveryRecovery,
+        );
       },
     );
     activeSession.agent.streamFn = providerPromptStreamFn;

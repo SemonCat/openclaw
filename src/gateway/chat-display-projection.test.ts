@@ -945,3 +945,20 @@ it("retains safe failure guidance alongside partial output", () => {
   expect(projected).not.toHaveProperty("errorBody");
   expect(projectChatDisplayMessage(projected)).toEqual(projected);
 });
+
+it.each([
+  { errorCode: "cyber_policy", errorType: "invalid_request" },
+  { diagnostics: [{ type: "provider_refusal", timestamp: 0, details: { category: "cyber" } }] },
+])("renders provider refusal guidance from saved error facts: %j", (fields) => {
+  const projected = projectChatDisplayMessage({
+    role: "assistant",
+    stopReason: "error",
+    content: [],
+    errorMessage: "PRIVATE_PROVIDER_DETAIL",
+    ...fields,
+  });
+  expect(JSON.stringify(projected)).toContain(
+    "The AI provider refused this request because it flagged possible cybersecurity risk (cyber_policy). Review the request and the provider's access requirements before continuing. Some actions may have completed; check their results.",
+  );
+  expect(JSON.stringify(projected)).not.toContain("PRIVATE_PROVIDER_DETAIL");
+});

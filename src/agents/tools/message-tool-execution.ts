@@ -71,6 +71,7 @@ import {
 } from "./message-tool-scheduled-execution.js";
 import { MessageToolSchema } from "./message-tool-schema.js";
 import {
+  consumeSourceReplyFinalControl,
   enforceSourceReplyOnlyMessageAction,
   enforceSourceReplyOnlyTextDirectives,
   enforceTrustedTurnExplicitAccount,
@@ -307,15 +308,11 @@ function* createMessageToolSteps(
           }),
         );
       }
-      // `final` is a host-owned source-reply completion control. It must
-      // not be dispatched to a provider or participate in idempotency.
-      const requestedSourceReplyFinal =
-        typeof params.final === "boolean" ? params.final : undefined;
+      const requestedFinal = consumeSourceReplyFinalControl(params);
       const sourceReplyFinal =
-        action === "send"
-          ? resolveMessageToolSourceReplyFinal(params, options?.messageToolFinalByDefault)
-          : requestedSourceReplyFinal;
-      delete params.final;
+        action === "send" && requestedFinal === undefined
+          ? resolveMessageToolSourceReplyFinal({}, options?.messageToolFinalByDefault)
+          : requestedFinal;
 
       const suppressedVisiblePayloadReason = sanitizeMessageToolVisiblePayload(
         params,
@@ -385,7 +382,7 @@ function* createMessageToolSteps(
         );
         assertActionCurrent();
         const sourceReplyDelivered =
-          requestedSourceReplyFinal === true && result.changed && !remove && !dryRun;
+          requestedFinal === true && result.changed && !remove && !dryRun;
         if (sourceReplyDelivered) {
           sourceReplyOperation?.markSourceReplyDelivered();
         }
@@ -590,6 +587,7 @@ function* createMessageToolSteps(
                   sandboxRoot: options?.sandboxRoot,
                   sandboxContainerWorkdir: options?.sandboxContainerWorkdir,
                   sourceReplyDeliveryMode: sourceReplySinkDeliveryMode,
+                  inputProvenance: options?.inputProvenance,
                   sourceReplyTranscriptOnly: options?.inputProvenance?.kind === "inter_session",
                   // Only an admitted channel source can arm terminal restart reconciliation.
                   // Preserve progress even without a source turn: recovery must not

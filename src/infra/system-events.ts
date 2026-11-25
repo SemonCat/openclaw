@@ -9,13 +9,9 @@ import {
 } from "@openclaw/normalization-core/string-coerce";
 import type { SessionEntryCreationOperation } from "../config/sessions/session-accessor.sqlite-entry-cache.types.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import { channelRouteDedupeKey } from "../plugin-sdk/channel-route.js";
 import { parseAgentSessionKey } from "../routing/session-key.js";
 import { resolveGlobalMap, resolveGlobalSingleton } from "../shared/global-singleton.js";
-import {
-  mergeDeliveryContext,
-  normalizeDeliveryContext,
-} from "../utils/delivery-context.shared.js";
+import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
 import type { DeliveryContext } from "../utils/delivery-context.types.js";
 import {
   execRequestMatches,
@@ -25,11 +21,23 @@ import {
 } from "./exec-request-context.js";
 import { generateSecureUuid } from "./secure-random.js";
 import {
+  cancelSystemEventCapacityWaiters,
+  releaseSystemEventCapacityWaiters,
+  type SystemEventCapacityWaiter,
+} from "./system-event-capacity.js";
+import {
   getSystemEventStorePath,
   isSystemEventStoreCurrent,
   registerSystemEventStoreOwner,
   recordSystemEventStoreReplaced,
 } from "./system-event-ownership.js";
+import {
+  cloneSystemEvent,
+  areDeliveryContextsEqual,
+  matchesConsumedSystemEvent,
+} from "./system-event-selection.js";
+
+export { resolveSystemEventDeliveryContext } from "./system-event-selection.js";
 
 export type SystemEvent = {
   /**
@@ -66,6 +74,7 @@ export class SystemEventQueueFullError extends Error {
 type SessionQueue = {
   queue: SystemEvent[];
   lastContextKey: string | null;
+  capacityWaiters: Set<SystemEventCapacityWaiter>;
 };
 
 const SYSTEM_EVENT_QUEUES_KEY = Symbol.for("openclaw.systemEvents.queues");
@@ -80,6 +89,8 @@ const wakeEvents = resolveGlobalSingleton(
   Symbol.for("openclaw.systemEvents.wakeEvents"),
   () => new WeakSet<SystemEvent>(),
 );
+const hasPoolCapacity = (entry: SessionQueue | undefined, wake: boolean) =>
+  !entry || entry.queue.filter((event) => wakeEvents.has(event) === wake).length < MAX_EVENTS;
 
 function settleSystemEventReceipt(event: SystemEvent, adopted: boolean): void {
   const settle = receiptSettlements.get(event);
@@ -115,6 +126,7 @@ const turnOwners = resolveGlobalSingleton(
       entry.queue = entry.queue.filter((event) => !owners.has(event));
       resetQueueState(key, entry);
       retireSystemEvents(removed);
+      retireSystemEventCapacityWaiters(key, entry);
     }
   },
 );
@@ -130,7 +142,11 @@ function retireSystemEvents(events: readonly SystemEvent[]): void {
 }
 
 function clearSystemEventQueues(value: Map<string, SessionQueue>) {
-  const removed = [...value.values()].flatMap((entry) => entry.queue.splice(0));
+  const entries = [...value.entries()];
+  const removed = entries.flatMap(([, entry]) => entry.queue.splice(0));
+  for (const [key, entry] of entries) {
+    retireSystemEventCapacityWaiters(key, entry);
+  }
   value.clear();
   retireSystemEvents(removed);
 }
@@ -154,6 +170,7 @@ registerSystemEventStoreOwner(SYSTEM_EVENT_QUEUES_KEY, () => {
     entry.queue = retained;
     resetQueueState(key, entry);
     retireSystemEvents(removed);
+    retireSystemEventCapacityWaiters(key, entry);
     recordSystemEventStoreReplaced();
   }
 });
@@ -193,16 +210,10 @@ function getSessionQueue(sessionKey: string): SessionQueue | undefined {
       entry.queue = entry.queue.filter((event) => !cancelled.includes(event));
       resetQueueState(key, entry);
       retireSystemEvents(cancelled);
+      notifySystemEventCapacityWaiters(key, entry);
     }
   }
   return queues.get(key);
-}
-
-function cloneSystemEvent(event: SystemEvent): SystemEvent {
-  return {
-    ...event,
-    ...(event.deliveryContext ? { deliveryContext: { ...event.deliveryContext } } : {}),
-  };
 }
 
 export function isSystemEventContextChanged(
@@ -255,7 +266,7 @@ function enqueueOwnedSystemEventEntry(
   }
   let entry = getSessionQueue(key);
   if (!entry) {
-    entry = { queue: [], lastContextKey: null };
+    entry = { queue: [], lastContextKey: null, capacityWaiters: new Set() };
     queues.set(key, entry);
   }
   const cleaned = text.trim();
@@ -293,8 +304,7 @@ function enqueueOwnedSystemEventEntry(
   // separately: a refused wake would leave the session waiting with nothing to resume it.
   // Accepted edge: a session may hold up to 2 * MAX_EVENTS entries.
   const wake = receiptOptions?.wake === true;
-  const pooled = entry.queue.filter((event) => wakeEvents.has(event) === wake).length;
-  if (pooled >= MAX_EVENTS && !(options.replace && entry.queue.some(matches))) {
+  if (!hasPoolCapacity(entry, wake) && !(options.replace && entry.queue.some(matches))) {
     const error = new SystemEventQueueFullError();
     log.warn(error.message, { sessionKey: key });
     if (receiptOptions?.throwOnFull) {
@@ -326,7 +336,46 @@ function enqueueOwnedSystemEventEntry(
   entry.queue.push(event);
   // Install the replacement before cancellation callbacks can enqueue more work.
   retireSystemEvents(replaced);
+  notifySystemEventCapacityWaiters(key, entry);
   return event;
+}
+
+/**
+ * Subscribe only while the wake pool is full. The caller handles a null result by retrying
+ * immediately, covering capacity released before subscription without timers or polling.
+ */
+export function subscribeSystemEventWakeCapacity(
+  sessionKey: string,
+  listener: SystemEventCapacityWaiter,
+): (() => void) | null {
+  const key = requireSessionKey(sessionKey);
+  const entry = queues.get(key);
+  if (!entry || hasPoolCapacity(entry, true)) {
+    return null;
+  }
+  entry.capacityWaiters.add(listener);
+  return () => {
+    entry.capacityWaiters.delete(listener);
+    deleteEmptySessionQueue(key, entry);
+  };
+}
+
+function notifySystemEventCapacityWaiters(key: string, entry: SessionQueue): void {
+  releaseSystemEventCapacityWaiters(entry.capacityWaiters, () =>
+    hasPoolCapacity(queues.get(key), true),
+  );
+  deleteEmptySessionQueue(key, entry);
+}
+
+function retireSystemEventCapacityWaiters(key: string, entry: SessionQueue): void {
+  cancelSystemEventCapacityWaiters(entry.capacityWaiters);
+  deleteEmptySessionQueue(key, entry);
+}
+
+function deleteEmptySessionQueue(key: string, entry: SessionQueue): void {
+  if (entry.queue.length === 0 && entry.capacityWaiters.size === 0 && queues.get(key) === entry) {
+    queues.delete(key);
+  }
 }
 
 export function enqueueSystemEvent(text: string, options: SystemEventOptions) {
@@ -612,38 +661,20 @@ function drainSystemEventsWith<T>(sessionKey: string, project: (event: SystemEve
   }
   const removed = entry.queue.splice(0);
   entry.lastContextKey = null;
-  queues.delete(key);
+  if (entry.capacityWaiters.size === 0) {
+    queues.delete(key);
+  }
   retireSystemEvents(removed);
+  notifySystemEventCapacityWaiters(key, entry);
   return removed.map(project);
-}
-
-function areDeliveryContextsEqual(left?: DeliveryContext, right?: DeliveryContext): boolean {
-  if (!left && !right) {
-    return true;
-  }
-  if (!left || !right) {
-    return false;
-  }
-  return channelRouteDedupeKey(left) === channelRouteDedupeKey(right);
-}
-
-function matchesConsumedSystemEvent(queued: SystemEvent, consumed: SystemEvent): boolean {
-  if (consumed.id !== undefined) {
-    // Queue-owned IDs govern modern consumption; only legacy ID-less snapshots use structure.
-    return queued.id === consumed.id;
-  }
-  return (
-    queued.text === consumed.text &&
-    queued.ts === consumed.ts &&
-    (queued.contextKey ?? null) === (consumed.contextKey ?? null) &&
-    areDeliveryContextsEqual(queued.deliveryContext, consumed.deliveryContext)
-  );
 }
 
 function resetQueueState(key: string, entry: SessionQueue) {
   if (entry.queue.length === 0) {
     entry.lastContextKey = null;
-    queues.delete(key);
+    if (entry.capacityWaiters.size === 0) {
+      queues.delete(key);
+    }
     return;
   }
   entry.lastContextKey =
@@ -702,6 +733,7 @@ function consumeSelectedSystemEventEntriesCore(
   }
   resetQueueState(key, entry);
   retireSystemEvents(retired);
+  notifySystemEventCapacityWaiters(key, entry);
   return selected;
 }
 
@@ -735,16 +767,6 @@ export function peekSystemEvents(sessionKey: string): string[] {
 
 export function hasSystemEvents(sessionKey: string) {
   return (getSessionQueue(sessionKey)?.queue.length ?? 0) > 0;
-}
-
-export function resolveSystemEventDeliveryContext(
-  events: readonly SystemEvent[],
-): DeliveryContext | undefined {
-  let resolved: DeliveryContext | undefined;
-  for (const event of events) {
-    resolved = mergeDeliveryContext(event.deliveryContext, resolved);
-  }
-  return resolved;
 }
 
 export function resetSystemEventsForTest() {

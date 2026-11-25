@@ -18,8 +18,20 @@ import { runInDetachedAsyncContext } from "../shared/detached-async-context.js";
 import { notifyListeners } from "../shared/listeners.js";
 import { encodeOwnedBuffer } from "../shared/owned-buffer.js";
 import type { DeliveryContext } from "../utils/delivery-context.types.js";
+import {
+  cancelNotifyOnExitRetry,
+  type NotifyOnExitRemoval,
+  type NotifyOnExitRetryCancel,
+} from "./bash-process-exit-notification.js";
 import { clampWithDefault, readEnvInt } from "./bash-tools.shared.js";
 import type { PrivateTempFileStream } from "./sessions/tools/private-temp-file.js";
+
+export {
+  acknowledgeNotifyOnExit,
+  recordNotifyOnExitRemoval,
+  recordNotifyOnExitRetryCancel,
+  removeNotifyOnExit,
+} from "./bash-process-exit-notification.js";
 
 const DEFAULT_JOB_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MIN_JOB_TTL_MS = 60 * 1000; // 1 minute
@@ -42,9 +54,6 @@ export function resolveProcessCleanupMs(value?: number): number {
 
 /** Lifecycle status recorded for background process sessions. */
 type ProcessStatus = "running" | "completed" | "failed" | "killed";
-
-/** Removes one queued notify-on-exit event, if it is still pending. */
-type NotifyOnExitRemoval = () => boolean;
 
 type PendingOutputChunk = {
   order: number;
@@ -178,9 +187,10 @@ export interface ProcessSession {
   notifyOnExit?: boolean;
   notifyOnExitEmptySuccess?: boolean;
   exitNotified?: boolean;
-  /** Set only after a terminal poll result is delivered or persisted. */
+  /** Set only after a terminal poll or complete retained log is delivered or persisted. */
   terminalPollObserved?: boolean;
   notifyOnExitRemoval?: NotifyOnExitRemoval;
+  notifyOnExitRetryCancel?: NotifyOnExitRetryCancel;
   // Deprecated declaration-closure compatibility only; runtime never uses this.
   // ProcessSupervisor owns raw processes. Remove when the public Plugin SDK closure no
   // longer reaches registry types, or at the next compatible boundary change.
@@ -387,6 +397,7 @@ function deleteFinishedSession(id: string): boolean {
   if (!session) {
     return false;
   }
+  cancelNotifyOnExitRetry(session);
   finishedSessions.delete(id);
   finishedSessionOutputChars -= session.output.length;
   session.durable?.remove();
@@ -631,37 +642,6 @@ export function markBackgrounded(session: ProcessSession) {
   }
 }
 
-/** Retains the precise completion-event removal handle on its process owner. */
-export function recordNotifyOnExitRemoval(
-  session: ProcessSession,
-  remove: NotifyOnExitRemoval,
-): void {
-  if (session.terminalPollObserved || session.requestCancelled) {
-    remove();
-    return;
-  }
-  session.notifyOnExitRemoval = remove;
-}
-
-/** Acknowledges one completion event without touching unrelated queue entries. */
-export function acknowledgeNotifyOnExit(record: {
-  notifyOnExitRemoval?: NotifyOnExitRemoval;
-  terminalPollObserved?: boolean;
-}): void {
-  record.terminalPollObserved = true;
-  removeNotifyOnExit(record);
-}
-
-/** Retire notification custody without claiming that retained output was observed. */
-export function removeNotifyOnExit(record: { notifyOnExitRemoval?: NotifyOnExitRemoval }): void {
-  const remove = record.notifyOnExitRemoval;
-  if (!remove) {
-    return;
-  }
-  remove();
-  record.notifyOnExitRemoval = undefined;
-}
-
 /** Returns the number of live background exec sessions without exposing process details. */
 export function getActiveBackgroundExecSessionCount(): number {
   let count = 0;
@@ -774,6 +754,9 @@ export function listFinishedSessions() {
 
 /** Test-only reset for in-memory registry state and retention timers. */
 function resetProcessRegistryForTests() {
+  for (const session of [...runningSessions.values(), ...finishedSessions.values()]) {
+    cancelNotifyOnExitRetry(session);
+  }
   clearTimeout(changeTimer);
   changeTimer = undefined;
   pendingChanges.clear();

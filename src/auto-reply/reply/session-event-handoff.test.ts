@@ -346,6 +346,20 @@ describe("session event target custody", () => {
     expect(() => assertTargetCurrent(target)).not.toThrow();
   });
 
+  it("refuses a retained completion after its conversation is replaced", async ({
+    nativeState: { env, storePath },
+  }) => {
+    const target = await captureTarget("main", sessionKey, { env });
+    await replaceSessionEntry(
+      { ...eventScope, env, storePath },
+      { sessionId: "new-session", lifecycleRevision: "new-revision", updatedAt: 2 },
+    );
+    const receipt = enqueueCompletion(target, { retainCapturedLifecycle: true });
+    await expect(receipt.accepted).resolves.toMatchObject({ ok: false });
+    await expectStopped(receipt, "failed", "original session generation");
+    expect(peekSystemEventEntries(sessionKey)).toEqual([]);
+  });
+
   it("captures cold events across an empty usage refresh", async ({ coldState: { env } }) => {
     const { refreshCostUsageCacheForAgent } =
       await import("../../infra/session-cost-usage-aggregation.js");

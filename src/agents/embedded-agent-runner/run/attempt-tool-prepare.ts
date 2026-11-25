@@ -1,5 +1,6 @@
 import type { SessionPermissionMode } from "../../../../packages/gateway-protocol/src/schema/sessions-row.js";
 import { messageToolOwnsVisibleReply } from "../../../auto-reply/source-reply-delivery-mode.js";
+import { composeSessionSourceAssertion } from "../../../config/sessions/session-source-authority.js";
 import type { DiagnosticTraceContext } from "../../../infra/diagnostic-trace-context.js";
 import { isEmbeddedMode } from "../../../infra/embedded-mode.js";
 import { materializeErrorStack } from "../../../infra/error-graph-internal.js";
@@ -385,6 +386,10 @@ export async function prepareEmbeddedAttemptToolBase(params: {
         inputProvenance: attempt.inputProvenance,
         disableMessageTool: attempt.disableMessageTool,
         forceMessageTool: attempt.forceMessageTool,
+        sourceReplyOnly: attempt.execCompletionDeliveryRecovery ? true : undefined,
+        sourceReplyDeliveryAllowed: attempt.execCompletionDeliveryRecovery
+          ? () => attempt.canRecoverExecCompletionDelivery?.() === true
+          : undefined,
         inheritedToolAllowlistRef: inheritedToolAllowlist,
         additionalInheritedToolNamesRef,
         cronCreatorToolAllowlistRef: cronCreatorToolAllowlist,
@@ -410,7 +415,16 @@ export async function prepareEmbeddedAttemptToolBase(params: {
         undefined,
         {
           reader: getReplyOperationSessionReader(attempt.replyOperation),
-          assertCurrent: assertActive,
+          assertCurrent: attempt.execCompletionDeliveryRecovery
+            ? composeSessionSourceAssertion([
+                assertActive,
+                () => {
+                  if (attempt.canRecoverExecCompletionDelivery?.() !== true) {
+                    throw new Error("Exec completion source delivery is no longer permitted.");
+                  }
+                },
+              ])
+            : assertActive,
         },
       );
       // Built-in tools retain their own authority wrappers; both harness paths share readiness.

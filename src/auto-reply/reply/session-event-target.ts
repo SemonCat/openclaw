@@ -303,10 +303,57 @@ export function assertSessionEventTargetCurrent(target: SessionEventTarget): voi
   }
 }
 
+export type SessionEventTargetFollow =
+  | { status: "current" }
+  | { status: "deleted" }
+  | { status: "new-lifecycle"; sessionId: string; lifecycleRevision?: string };
+
+export async function followSessionEventTargetForHost(
+  target: SessionEventTarget,
+): Promise<SessionEventTargetFollow> {
+  assertSessionEventTargetCurrent(target);
+  if (!target.sessionId || !target.agentId || !target.sessionKey || !target.storePath) {
+    return { status: "current" };
+  }
+  const { withSessionEntryReadOnlyInWorker } =
+    await import("../../config/sessions/session-entry-read-runtime.js");
+  const entry = await withSessionEntryReadOnlyInWorker(
+    {
+      agentId: target.agentId,
+      storePath: target.storePath,
+      sessionKey: target.sessionKey,
+      env: targetScopes.get(target)?.env,
+    },
+    () => assertSessionEventTargetCurrent(target),
+    async (read) => {
+      if (!read.ok) {
+        throw read.error;
+      }
+      return read.value;
+    },
+  );
+  if (!entry?.sessionId) {
+    return { status: "deleted" };
+  }
+  if (entry.lifecycleRevision !== target.lifecycleRevision) {
+    return {
+      status: "new-lifecycle",
+      sessionId: entry.sessionId,
+      lifecycleRevision: entry.lifecycleRevision,
+    };
+  }
+  target.sessionId = entry.sessionId;
+  return { status: "current" };
+}
+
 /** Deferred producers retain snapshots; only admitted consumption holds live generation facts. */
 export async function prepareSessionEventTargetForHost(
   target: SessionEventTarget,
-  options: { createIfMissing?: true; assertAcceptanceCurrent?: () => void } = {},
+  options: {
+    createIfMissing?: true;
+    retainCapturedLifecycle?: true;
+    assertAcceptanceCurrent?: () => void;
+  } = {},
 ) {
   assertSessionEventTargetCurrent(target);
   if (!target.agentId || !target.sessionKey || !target.storePath) {
@@ -353,6 +400,7 @@ export async function prepareSessionEventTargetForHost(
       lease = await prepareChatLease(chatRef({ agentId, storePath, sessionKey }), {
         env,
         ...(target.sessionId ? {} : { absent: true }),
+        ...(target.sessionId && options.retainCapturedLifecycle ? { lifecycle: target } : {}),
       });
       prepared?.assertCurrent();
       assertAcceptance();
@@ -418,6 +466,37 @@ export async function prepareSessionEventTargetForHost(
     };
   } catch (error) {
     lease?.release();
+    throw error;
+  }
+}
+
+export async function prepareRotatedSessionEventTargetForHost(params: {
+  agentId: string;
+  sessionKey: string;
+  sessionId: string;
+  env?: NodeJS.ProcessEnv;
+  captured?: Pick<SessionEventTarget, "lifecycleRevision">;
+  assertCurrent: () => void;
+}) {
+  const { agentId, sessionKey, sessionId, env, captured, assertCurrent } = params;
+  const replacement = await captureSessionEventTargetForHost(agentId, sessionKey, {
+    env,
+    assertCurrent,
+  });
+  if (replacement.sessionId !== sessionId) {
+    throw new Error("Session event reply owner lost its rotated destination");
+  }
+  if (captured && replacement.lifecycleRevision !== captured.lifecycleRevision) {
+    throw new Error("Session event reply destination changed conversation");
+  }
+  const lease = await prepareSessionEventTargetForHost(replacement, {
+    retainCapturedLifecycle: captured ? true : undefined,
+  });
+  try {
+    assertCurrent();
+    return { replacement, lease };
+  } catch (error) {
+    lease.release();
     throw error;
   }
 }
