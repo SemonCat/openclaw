@@ -943,6 +943,13 @@ Slack supports `read`, `reactions`, `list-pins`, `member-info`, `emoji-list`, an
 Older external adapters and unverified plugins retain the exact-current-conversation
 restriction. These declarations apply only to the listed read actions.
 
+For external `download-file` under the host's exact-current restriction, the
+caller can omit a destination when the host has matching provider and account
+context and a native `toolContext.currentChannelId`. The adapter receives that
+context with the original file parameters and must verify that the requested
+attachment belongs to the native conversation. An outbound delivery alias does
+not establish attachment scope.
+
 Delegated Slack member info is limited to the current requester on the same account,
 and emoji discovery uses the trusted workspace. Neither metadata action requires
 a channel target.

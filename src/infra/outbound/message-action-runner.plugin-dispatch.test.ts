@@ -114,6 +114,134 @@ describe("runMessageAction plugin dispatch", () => {
     setActivePluginRegistry(createTestRegistry([]));
     vi.clearAllMocks();
   });
+
+  describe("external attachment downloads", () => {
+    const channel = "filechat";
+    const currentContext = {
+      currentChannelProvider: channel,
+      currentChannelId: "channel:native-room",
+      currentMessagingTarget: "user:delivery-peer",
+      currentChatType: "direct" as const,
+      currentThreadTs: "thread-1",
+    };
+    const handleAction = vi.fn<Parameters<typeof createActionPlugin>[1]["handleAction"]>(async () =>
+      jsonResult({ ok: true, fileName: "fixture.txt" }),
+    );
+    const requester = {
+      requesterAccountId: "default",
+      requesterSenderId: "fixture-sender",
+    };
+    const runDownload = (
+      params: Record<string, unknown> = {},
+      options: Partial<ActionInput> = {},
+    ) =>
+      runDelegated(
+        channel,
+        "download-file",
+        { postId: "fixture-post", fileId: "fixture-file", ...params },
+        {
+          toolContext: currentContext,
+          messageActionAuthorization: {
+            toolContext: currentContext,
+            ...requester,
+          },
+          ...options,
+        },
+      );
+
+    beforeEach(() => {
+      const plugin = createActionPlugin(channel, {
+        actions: ["download-file"],
+        gatewayActions: [],
+        handleAction,
+        messaging: { targetResolver: { looksLikeId: () => true } },
+      });
+      registerExternalPlugin({
+        ...plugin,
+        actions: { ...plugin.actions, requiresTrustedRequesterSender: () => true },
+      });
+    });
+
+    it("dispatches a post/file lookup in the authenticated native conversation without a destination", async () => {
+      await expect(runDownload()).resolves.toMatchObject({
+        payload: { ok: true, fileName: "fixture.txt" },
+      });
+      expect(handleAction).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          accountId: "default",
+          requesterAccountId: "default",
+          requesterSenderId: "fixture-sender",
+          toolContext: currentContext,
+          params: { channel, accountId: "default", postId: "fixture-post", fileId: "fixture-file" },
+        }),
+      );
+    });
+
+    it.each(["channel:native-room", "native-room"])(
+      "preserves explicit channelId scope when the native ID is %s",
+      async (currentChannelId) => {
+        const toolContext = {
+          currentChannelProvider: channel,
+          currentChannelId,
+          currentChatType: "channel" as const,
+        };
+        await expect(
+          runDownload(
+            { channelId: "native-room" },
+            { toolContext, messageActionAuthorization: { ...requester, toolContext } },
+          ),
+        ).resolves.toMatchObject({ payload: { ok: true } });
+        expect(handleAction).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            params: {
+              channel,
+              accountId: "default",
+              postId: "fixture-post",
+              fileId: "fixture-file",
+              channelId: "native-room",
+            },
+          }),
+        );
+      },
+    );
+
+    it.each([
+      ["foreign provider", { ...currentContext, currentChannelProvider: "other" }, "default"],
+      ["foreign account", currentContext, "other"],
+      ["missing requester account", currentContext, undefined],
+      ["missing native ID", { ...currentContext, currentChannelId: undefined }, "default"],
+      ["missing native context", undefined, "default"],
+    ] as const)("rejects %s before dispatch", async (_label, toolContext, requesterAccountId) => {
+      await expect(
+        runDownload({}, { messageActionAuthorization: { toolContext, requesterAccountId } }),
+      ).rejects.toThrow("requires the exact current conversation and account");
+      expect(handleAction).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { channelId: "foreign-room" },
+      { chatId: "user:delivery-peer" },
+      { channelId: "native-room", chatId: "user:delivery-peer" },
+      { channelId: "native-room", roomId: "native-room" },
+      { channelId: "native-room", targets: ["foreign-room"] },
+      { channelId: ["foreign-room"] },
+      { roomId: { id: "foreign-room" } },
+      { chatId: true },
+    ])("rejects foreign or conflicting scopes %j", async (params) => {
+      await expect(runDownload(params)).rejects.toThrow(
+        "requires the exact current conversation and account",
+      );
+      expect(handleAction).not.toHaveBeenCalled();
+    });
+
+    it("still rejects a standard delivery target", async () => {
+      await expect(runDownload({ target: "channel:foreign-room" })).rejects.toThrow(
+        "download-file does not accept a target",
+      );
+      expect(handleAction).not.toHaveBeenCalled();
+    });
+  });
+
   describe("alias-based plugin action dispatch", () => {
     const { handleAction, plugin: actionHubPlugin } = useActionHubPluginFixture();
     const accountError = "requires the exact current conversation and account";

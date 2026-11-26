@@ -179,6 +179,14 @@ export function resolveExactCurrentConversationMatch(params: {
   ) {
     return false;
   }
+  const useNativeDownloadScope =
+    params.pluginTrust === "external" && params.ctx.action === "download-file";
+  if (
+    useNativeDownloadScope &&
+    (params.ctx.params.targets !== undefined || params.ctx.params.channelIds !== undefined)
+  ) {
+    return false;
+  }
   const normalizeTarget =
     params.pluginTrust === "bundled" ? params.plugin.messaging?.normalizeTarget : undefined;
   const providerPrefixes = params.plugin.messaging?.targetPrefixes;
@@ -208,7 +216,11 @@ export function resolveExactCurrentConversationMatch(params: {
       continue;
     }
     const normalizedTarget = normalize(rawTarget, impliedKind);
-    if (hasTargetInput(rawTarget) && !normalizedTarget) {
+    if (
+      !normalizedTarget &&
+      (hasTargetInput(rawTarget) ||
+        (useNativeDownloadScope && rawTarget != null && typeof rawTarget !== "string"))
+    ) {
       return false;
     }
     addHostConversationTarget(requestedTargets, normalizedTarget);
@@ -242,18 +254,25 @@ export function resolveExactCurrentConversationMatch(params: {
     return false;
   }
   const currentTargets = new Map<string, HostConversationTarget>();
-  for (const value of [
-    params.ctx.toolContext?.currentChannelId,
-    params.ctx.toolContext?.currentMessagingTarget,
-  ]) {
-    addHostConversationTarget(currentTargets, normalize(value));
+  addHostConversationTarget(
+    currentTargets,
+    normalize(
+      params.ctx.toolContext?.currentChannelId,
+      useNativeDownloadScope ? "channel" : undefined,
+    ),
+  );
+  if (!useNativeDownloadScope) {
+    addHostConversationTarget(
+      currentTargets,
+      normalize(params.ctx.toolContext?.currentMessagingTarget),
+    );
   }
   const currentTargetList = Array.from(currentTargets.values());
   if (currentTargetList.length === 0 || hasConflictingTargetKinds(currentTargetList)) {
     return false;
   }
   if (requestedTargetList.length === 0) {
-    return false;
+    return useNativeDownloadScope;
   }
   const currentChatType = normalizeChatType(params.ctx.toolContext?.currentChatType);
   const matchesCurrentTarget = (requestedTarget: HostConversationTarget) =>
