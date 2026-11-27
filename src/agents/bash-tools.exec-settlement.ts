@@ -4,6 +4,10 @@ import {
   settleExecSessionFinalization,
   type ProcessSession,
 } from "./bash-process-registry.js";
+import {
+  finalizeExecContinuation,
+  settleExecContinuationNotification,
+} from "./bash-tools.exec-continuations.js";
 import type { ExecProcessOutcome } from "./bash-tools.exec-output.js";
 
 /** Settle the process owner's ledger and notifications before releasing scope joins. */
@@ -31,18 +35,18 @@ export async function settleExecProcessExit({
   } = finalOutcome;
   const markProcessExited = () =>
     markExited(session, exitCode, exitSignal, processStatus, exitReason, noOutputTimedOut);
-  // Keep the output file only when it holds output the wake or result omits.
-  const file = session.outputFile;
-  if (file) {
-    // An exit wake shows only the tail; a foreground result or process log shows the window.
-    const visibleChars =
-      session.backgrounded && session.notifyOnExit ? session.tail.length : session.output.length;
-    if (!(await file.close()) || session.totalOutputChars <= visibleChars) {
-      session.outputFile = undefined;
-      await file.remove();
-    }
-  }
   try {
+    // Keep the output file only when it holds output the wake or result omits.
+    const file = session.outputFile;
+    if (file) {
+      // An exit wake shows only the tail; a foreground result or process log shows the window.
+      const visibleChars =
+        session.backgrounded && session.notifyOnExit ? session.tail.length : session.output.length;
+      if (!(await file.close()) || session.totalOutputChars <= visibleChars) {
+        session.outputFile = undefined;
+        await file.remove();
+      }
+    }
     const shouldNotify = !session.exited;
     const settlement = onSettledBeforeNotify?.(finalOutcome);
     if (settlement instanceof Promise) {
@@ -51,9 +55,12 @@ export async function settleExecProcessExit({
     if (shouldNotify) {
       markProcessExited();
       await notifyOnExit(session, finalOutcome.status);
+    } else {
+      settleExecContinuationNotification(session, "skipped");
     }
   } catch (error) {
     session.finalizationFailed = true;
+    settleExecContinuationNotification(session, "failed");
     // Keep the exact process owner through failed-outcome correction, including
     // notification failures after the process moved into completed retention.
     finalOutcome = failureOutcome(error);
@@ -87,6 +94,12 @@ export async function settleExecProcessExit({
         }
       }
       settleExecSessionFinalization(session);
+      finalizeExecContinuation(
+        session,
+        session.finalizationFailed === true ||
+          session.cleanupUncertain === true ||
+          (finalOutcome.status === "failed" && finalOutcome.failureKind === "runtime-error"),
+      );
     }
   }
   return finalOutcome;

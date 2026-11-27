@@ -3,7 +3,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { expectDefined } from "@openclaw/normalization-core/expect";
 import { expect, test, vi } from "vitest";
-import { createDeferred, withinTest } from "../../test/helpers/promise.js";
+import {
+  awaitGateBeforeSettlement,
+  createDeferred,
+  withinTest,
+} from "../../test/helpers/promise.js";
 import * as dispatch from "../auto-reply/dispatch.js";
 import * as routedReplies from "../auto-reply/reply/route-reply.js";
 import * as sessionEvents from "../auto-reply/reply/session-event-handoff.js";
@@ -20,6 +24,7 @@ import {
   peekSystemEventEntries,
   resetSystemEventsForTest,
 } from "../infra/system-events.js";
+import { createPluginRuntime } from "../plugins/runtime/index.js";
 import { getProcessSupervisor } from "../process/supervisor/index.js";
 import { openOpenClawStateDatabase } from "../state/openclaw-state-db.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
@@ -74,8 +79,9 @@ test.for([
   { sessionScope: "per-sender", stopAt: "origin" },
   { sessionScope: "global", stopAt: "origin" },
   { sessionScope: "per-sender", stopAt: "active destination" },
+  { sessionScope: "per-sender", stopAt: "successor" },
 ] as const)(
-  "stops the ordinary $sessionScope completion from $stopAt after process-record eviction",
+  "tracks the ordinary $sessionScope completion through $stopAt after process-record eviction",
   async ({ sessionScope, stopAt }, { signal, onTestFinished }) => {
     const work = withOpenClawTestState(
       { label: "ordinary-exec-request-stop", env: { OPENCLAW_TEST_FAST: "0" } },
@@ -100,6 +106,10 @@ test.for([
         };
         const continuationScope = `routed-continuation:${sessionScope}`;
         const config = { ...completionConfig(directory), session: { scope: sessionScope } };
+        const getPendingExecContinuations = expectDefined(
+          createPluginRuntime().events.getPendingExecContinuations,
+          "Core plugin runtime continuation snapshot",
+        );
         const execTool = (defaults: ExecToolDefaults) =>
           createExecTool({
             config,
@@ -124,6 +134,8 @@ test.for([
         });
         const entered = createDeferred();
         const releaseModel = createDeferred();
+        const successorEntered = createDeferred();
+        const releaseSuccessor = createDeferred();
         const completionCreated =
           createDeferred<ReturnType<typeof sessionEvents.enqueueSessionEventForHost>>();
         const enqueue = sessionEvents.enqueueSessionEventForHost;
@@ -167,22 +179,29 @@ test.for([
           }
           if (params.prompt.includes("ROUTED_REQUEST_COMPLETE")) {
             continuationRuns += 1;
-            const exec = execTool({
-              runId: params.runId,
-              sessionKey: params.sessionKey,
-              sessionId: params.sessionId,
-              agentId: params.agentId,
-              scopeKey: continuationScope,
-            });
-            const running = await exec.execute("routed-continuation", {
-              command: nodeCommand('require("node:fs").watch(".", () => {})'),
-              yieldMs: 10,
-              timeoutSeconds: 60,
-            });
-            continuedProcess = expectDefined(
-              getSession(runningSession(running.details).sessionId),
-              "continued process",
-            );
+            if (stopAt === "successor") {
+              successorEntered.resolve();
+              await releaseSuccessor.promise;
+              return { payloads: [{ text: "NO_REPLY" }], meta: { durationMs: 0 } };
+            }
+            if (stopAt === "active destination") {
+              const exec = execTool({
+                runId: params.runId,
+                sessionKey: params.sessionKey,
+                sessionId: params.sessionId,
+                agentId: params.agentId,
+                scopeKey: continuationScope,
+              });
+              const running = await exec.execute("routed-continuation", {
+                command: nodeCommand('require("node:fs").watch(".", () => {})'),
+                yieldMs: 10,
+                timeoutSeconds: 60,
+              });
+              continuedProcess = expectDefined(
+                getSession(runningSession(running.details).sessionId),
+                "continued process",
+              );
+            }
           }
           entered.resolve();
           await releaseModel.promise;
@@ -199,10 +218,13 @@ test.for([
         });
         let predecessor: ReturnType<typeof enqueue> | undefined;
         let completion: ReturnType<typeof enqueue> | undefined;
-        const onAbort = () => releaseModel.resolve();
+        const onAbort = () => {
+          releaseModel.resolve();
+          releaseSuccessor.resolve();
+        };
         signal.addEventListener("abort", onAbort, { once: true });
         try {
-          if (stopAt === "origin") {
+          if (stopAt !== "active destination") {
             predecessor = enqueue("Hold the predecessor", {
               agentId: "main",
               sessionKey: destination,
@@ -219,6 +241,7 @@ test.for([
             const finish = () => {
               if (!done && fs.existsSync(${JSON.stringify(releasePath)})) {
                 done = true; watcher.close(); process.stdout.write("ROUTED_REQUEST_COMPLETE");
+                process.exitCode = ${stopAt === "successor" ? 7 : 0};
               }
             };
             const watcher = fs.watch(${JSON.stringify(directory)}, finish);
@@ -233,13 +256,45 @@ test.for([
             return exec.execute("routed-completion", { command, yieldMs: 10, timeoutSeconds: 60 });
           });
           const { sessionId } = runningSession(started.details);
+          const target = { ...continuation, runId: origin.runId };
+          const pending = getPendingExecContinuations(target);
+          expect(pending).toHaveLength(1);
+          const receipt = pending[0]!;
+          for (const mismatch of [
+            { agentId: "another-agent" },
+            { sessionKey: origin.sessionKey },
+            { sessionId: origin.sessionId },
+            { runId: continuation.runId },
+          ]) {
+            expect(getPendingExecContinuations({ ...target, ...mismatch })).toEqual([]);
+          }
           await fs.writeFile(releasePath, "release");
           await waitForExecScope(origin.sessionKey);
-          expect(getFinishedSession(sessionId)?.exitCode).toBe(0);
+          expect(getFinishedSession(sessionId)?.exitCode).toBe(stopAt === "successor" ? 7 : 0);
           completion = await withinTest(completionCreated.promise, signal);
           await expect(completion.accepted).resolves.toEqual({ ok: true });
           deleteSession(sessionId);
           expect(getFinishedSession(sessionId)).toBeUndefined();
+          expect(getPendingExecContinuations(target)[0]).toBe(receipt);
+          if (stopAt === "successor") {
+            expect(continuationRuns).toBe(0);
+            releaseModel.resolve();
+            await withinTest(
+              awaitGateBeforeSettlement(
+                successorEntered.promise,
+                receipt,
+                "The continuation settled before its successor executed",
+              ),
+              signal,
+            );
+            expect(continuationRuns).toBe(1);
+            expect(getPendingExecContinuations(target)[0]).toBe(receipt);
+            releaseSuccessor.resolve();
+            await expect(withinTest(receipt, signal)).resolves.toBe("completed");
+            expect(getPendingExecContinuations(target)).toEqual([]);
+            expect(send).not.toHaveBeenCalled();
+            return;
+          }
           const neighbor = expectDefined(
             enqueueSystemEventEntry(
               "Unrelated queued reminder",
@@ -268,6 +323,8 @@ test.for([
           releaseModel.resolve();
           await Promise.all([completion.settled, predecessor?.settled]);
           expect(await completion.settled).toMatchObject({ status: "cancelled", delivered: false });
+          await expect(receipt).resolves.toBe("cancelled");
+          expect(getPendingExecContinuations(target)).toEqual([]);
           expect(continuationRuns).toBe(stopAt === "origin" ? 0 : 1);
           expect(send).not.toHaveBeenCalled();
           expect(peekSystemEventEntries(destinationQueue)).toEqual([neighbor]);
@@ -292,7 +349,7 @@ test.for([
           expect(continuationRuns).toBe(stopAt === "origin" ? 0 : 1);
           expect(send).not.toHaveBeenCalled();
         } finally {
-          releaseModel.resolve();
+          onAbort();
           await fs.writeFile(releasePath, "release");
           getProcessSupervisor().cancelScope(origin.sessionKey, "manual-cancel");
           getProcessSupervisor().cancelScope(continuationScope, "manual-cancel");

@@ -456,8 +456,11 @@ it.each([
   expect(readBackgroundProcesses({ ...scope, agentId: "other" }).processes).toEqual([]);
   expectRoutingReleased(retained);
   expect(retained?.stdin).toBeUndefined();
-  expect(retained?.notifyOnExitRemoval).toBe(trace.includes("enqueue") ? removal : undefined);
   expect(removal).not.toHaveBeenCalled();
+  assert(retained);
+  acknowledgeNotifyOnExit(retained);
+  expect(removal).toHaveBeenCalledTimes(trace.includes("enqueue") ? 1 : 0);
+  expect(retained.notifyOnExitRemoval).toBeUndefined();
 });
 it.each(["task", "persistent task", "stdin"])(
   "settles asynchronous %s failure before releasing the exec scope",

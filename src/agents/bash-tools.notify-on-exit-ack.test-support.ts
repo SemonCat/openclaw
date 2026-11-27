@@ -17,6 +17,7 @@ export async function startDeferredNotifyRun(params: {
   agentId?: string;
   notifyDeliveryContext?: DeliveryContext;
   requestOwners?: readonly ExecRequestOwner[];
+  notifyOnExitEmptySuccess?: boolean;
 }) {
   const exit = createDeferredCore<Awaited<ReturnType<ManagedRun["wait"]>>>();
   const activity = { resultSettled: false, lastOutputAtMs: Date.now() };
@@ -39,6 +40,7 @@ export async function startDeferredNotifyRun(params: {
     maxOutput: 1000,
     pendingMaxOutput: 1000,
     notifyOnExit: true,
+    notifyOnExitEmptySuccess: params.notifyOnExitEmptySuccess,
     sessionKey: params.sessionKey,
     agentId: params.agentId,
     notifyDeliveryContext: params.notifyDeliveryContext,

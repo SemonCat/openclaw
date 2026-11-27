@@ -33,6 +33,7 @@ import { describeExecTool } from "./bash-tools.descriptions.js";
 import { processGatewayAllowlist } from "./bash-tools.exec-host-gateway.js";
 import { executeNodeHostCommand } from "./bash-tools.exec-host-node.js";
 import { ExecProcessPreflightError } from "./bash-tools.exec-launch.js";
+import { trackExecContinuation } from "./bash-tools.exec-notify.js";
 import {
   buildBackgroundExecFollowUp,
   buildExecRuntimeErrorOutcome,
@@ -655,6 +656,7 @@ export function createExecTool(defaults?: ExecToolDefaults) {
         yielded = true;
         run.disableUpdates();
         markBackgrounded(run.session);
+        withoutGatewayToolCallerIdentity(() => trackExecContinuation(run.session));
         backgrounded.resolve({ status: "backgrounded" });
       };
 

@@ -422,6 +422,7 @@ export type PluginRuntimeCore = {
   events: {
     onAgentEvent: typeof import("../../infra/agent-events.js").onAgentEvent;
     onSessionTranscriptUpdate: typeof import("../../sessions/transcript-events.js").onSessionTranscriptUpdate;
+    getPendingExecContinuations?: typeof import("../../agents/bash-tools.exec-continuations.js").getPendingExecContinuations;
   };
   logging: {
     shouldLogVerbose: typeof import("../../globals.js").shouldLogVerbose;

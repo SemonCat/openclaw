@@ -129,7 +129,7 @@ keep the existing synchronous fallback.
 
   </Accordion>
   <Accordion title="api.runtime.events">
-    Event subscriptions.
+    Event subscriptions and background exec continuation receipts.
 
     ```typescript
     api.runtime.events.onAgentEvent((event) => {
@@ -139,6 +139,20 @@ keep the existing synchronous fallback.
       /* ... */
     });
     ```
+
+    `getPendingExecContinuations?.({ agentId, sessionKey, sessionId, runId })`
+    synchronously snapshots the pending automatic continuations of ordinary
+    wake-armed background execs. The agent, session key, and session ID must match the
+    destination captured at launch, and `runId` must match the originating turn.
+    The same pending exec returns the same promise in repeated snapshots,
+    including while its successor waits for admission, runs, or delivers a reply.
+
+    The receipt resolves to `completed` when the successor settles successfully,
+    `skipped` when no successor is needed, `cancelled` when the host cancels the
+    continuation, or `failed` on host failure. Polling and acknowledging the
+    terminal result can make a successor unnecessary. A nonzero command exit can
+    still have a successful successor. Receipts are held in memory for the
+    current host process. Use optional chaining to support older hosts.
 
   </Accordion>
   <Accordion title="api.runtime.logging">

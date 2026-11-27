@@ -32,6 +32,10 @@ import {
   type ProcessSession,
 } from "./bash-process-registry.js";
 import {
+  registerExecContinuation,
+  settleExecContinuationNotification,
+} from "./bash-tools.exec-continuations.js";
+import {
   appendExecTimeoutRetryGuidance,
   hasExitWake,
   renderExecExitLabel,
@@ -139,6 +143,12 @@ export function listYieldAwaitableExecs(chat: ExecChat | undefined): ProcessSess
   );
 }
 
+export function trackExecContinuation(session: ProcessSession): void {
+  if (!session.durable && !session.exitWakeAfterYield && hasExitWake(session)) {
+    registerExecContinuation(session);
+  }
+}
+
 /** The notification owner keeps a wake alive through finalization and receipt settlement. */
 export function hasExecYieldWake(chat: ExecChat): boolean {
   if (listYieldAwaitableExecs(chat).length > 0) {
@@ -216,6 +226,7 @@ export async function maybeNotifyOnExit(
     // A suppressed exit (Stop, kill) still releases the yielded run.
     resume.awaited.delete(session);
     resume.changed?.();
+    settleExecContinuationNotification(session, "skipped");
   }
 }
 
@@ -280,6 +291,11 @@ async function notifyOnExit(
   const eventText = prepareExecExitWake(session, status);
   const sessionKey = session.sessionKey?.trim();
   if (!eventText || !sessionKey) {
+    const cancelled =
+      session.exitReason === "manual-cancel" ||
+      session.requestCancelled ||
+      readExecRequestOwners(session)?.some((owner) => owner.signal.aborted);
+    settleExecContinuationNotification(session, cancelled ? "cancelled" : "skipped");
     return;
   }
   const notifySessionTarget = session.notifySessionTarget;
@@ -298,6 +314,7 @@ async function notifyOnExit(
   if (session.resumesYieldedRun || (!subagentSession && !isSubagentSessionKey(sessionKey))) {
     const agentId = session.agentId ?? parseAgentSessionKey(eventSessionKey)?.agentId;
     if (!agentId || !notifySessionTarget) {
+      settleExecContinuationNotification(session, "failed");
       logWarn(
         `exec: completion ${session.id} has no admitted session destination; inspect its process result.`,
       );
@@ -307,7 +324,7 @@ async function notifyOnExit(
     pendingExitWakes.add(wake);
     let retryCancelled = false;
     let cancelCapacityWait: (() => void) | undefined;
-    const cancelRetry = () => {
+    const stopRetry = () => {
       retryCancelled = true;
       pendingExitWakes.delete(wake);
       cancelCapacityWait?.();
@@ -315,6 +332,20 @@ async function notifyOnExit(
       if (session.notifyOnExitRetryCancel === cancelRetry) {
         session.notifyOnExitRetryCancel = undefined;
       }
+    };
+    const cancelRetry = () => {
+      stopRetry();
+      settleExecContinuationNotification(
+        session,
+        session.terminalPollObserved ? "skipped" : "cancelled",
+      );
+    };
+    const failRetry = (error: unknown) => {
+      stopRetry();
+      settleExecContinuationNotification(session, "failed");
+      logWarn(
+        `exec: completion was not admitted (${formatErrorMessage(error)}); inspect the process result.`,
+      );
     };
     const alreadyCollected = () =>
       retryCancelled ||
@@ -355,17 +386,28 @@ async function notifyOnExit(
             retainCapturedLifecycle: true,
           },
         );
-        cancelRetry();
+        stopRetry();
         pendingExitWakes.add(wake);
-        recordNotifyOnExitRemoval(session, receipt.cancel);
+        let cancelledByPoll = false;
+        recordNotifyOnExitRemoval(session, () => {
+          const cancelled = receipt.cancel();
+          cancelledByPoll ||= cancelled && session.terminalPollObserved === true;
+          return cancelled;
+        });
         void receipt.settled.then((outcome) => {
           pendingExitWakes.delete(wake);
+          settleExecContinuationNotification(
+            session,
+            cancelledByPoll && outcome.status === "cancelled" && !outcome.executionStarted
+              ? "skipped"
+              : outcome.status,
+          );
           if (outcome.status === "failed") {
             logWarn(
               `exec: completion delivery failed (${outcome.error}); inspect the process result.`,
             );
           }
-        });
+        }, failRetry);
       } catch (error) {
         if (error instanceof SystemEventQueueFullError) {
           const cancel = subscribeSystemEventWakeCapacity(
@@ -376,7 +418,7 @@ async function notifyOnExit(
                 cancelRetry();
                 return;
               }
-              void enqueueCompletion();
+              void enqueueCompletion().catch(failRetry);
             },
           );
           if (cancel) {
@@ -387,15 +429,13 @@ async function notifyOnExit(
           }
           return;
         }
-        cancelRetry();
-        logWarn(
-          `exec: completion was not admitted (${formatErrorMessage(error)}); inspect the process result.`,
-        );
+        failRetry(error);
       }
     };
-    await enqueueCompletion();
+    await enqueueCompletion().catch(failRetry);
     return;
   }
+  settleExecContinuationNotification(session, "skipped");
   // Subagent results remain available to process poll and the announce owner.
   try {
     const remove = enqueueSystemEventWithReceipt(

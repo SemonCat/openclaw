@@ -539,6 +539,9 @@ export function createPluginRuntimeMock(overrides: PluginRuntimeMockOverrides = 
       onSessionTranscriptUpdate: vi.fn<PluginRuntime["events"]["onSessionTranscriptUpdate"]>(
         () => () => {},
       ),
+      getPendingExecContinuations: vi.fn<
+        NonNullable<PluginRuntime["events"]["getPendingExecContinuations"]>
+      >(() => []),
     },
     logging: {
       shouldLogVerbose: vi.fn(() => false),

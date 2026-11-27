@@ -7,7 +7,10 @@ import {
   createDeferred,
   withinTest,
 } from "../../../test/helpers/promise.js";
+import { appendOutput } from "../../agents/bash-process-registry.js";
 import { resetProcessRegistryForTests } from "../../agents/bash-process-registry.test-support.js";
+import { getPendingExecContinuations } from "../../agents/bash-tools.exec-continuations.js";
+import { trackExecContinuation } from "../../agents/bash-tools.exec-notify.js";
 import { startDeferredNotifyRun } from "../../agents/bash-tools.notify-on-exit-ack.test-support.js";
 import { createProcessTool } from "../../agents/bash-tools.process.js";
 import type { RunEmbeddedAgentParams } from "../../agents/embedded-agent-runner/run/params.js";
@@ -103,10 +106,16 @@ it.for([false, true])(
         });
         const started = createDeferred();
         const release = createDeferred();
+        const postEntered = createDeferred();
+        const releasePost = createDeferred();
         const previousRegistry = captureActivePluginRegistrySnapshot();
-        const explicitPosts = vi.fn(async ({ params }: ChannelMessageActionContext) =>
-          jsonResult({ ok: true, messageId: "explicit-result", channelId: params.to }),
-        );
+        const explicitPosts = vi.fn(async ({ params }: ChannelMessageActionContext) => {
+          if (params.message === "The requested background result is ready") {
+            postEntered.resolve();
+            await releasePost.promise;
+          }
+          return jsonResult({ ok: true, messageId: "explicit-result", channelId: params.to });
+        });
         const registry = createTestRegistry([
           {
             pluginId: "mattermost",
@@ -328,22 +337,50 @@ it.for([false, true])(
           expect(automatic).not.toHaveBeenCalled();
           expect(explicitPosts).not.toHaveBeenCalled();
           if (!denyMessageTool) {
+            const continuationTarget = {
+              ...scope,
+              sessionId: fixtureId,
+              runId: "exec-privacy-wake",
+            };
+            const process = await startDeferredNotifyRun({
+              spawn,
+              ...scope,
+              notifyDeliveryContext: route,
+              notifyOnExitEmptySuccess: true,
+            });
+            process.run.session.startedByRunId = continuationTarget.runId;
+            trackExecContinuation(process.run.session);
+            const pending = getPendingExecContinuations(continuationTarget);
+            expect(pending).toHaveLength(1);
+            const continuation = pending[0]!;
+            appendOutput(process.run.session, "stdout", "USEFUL_SUCCESS code 0\n");
+            await process.finish();
+            await withinTest(
+              awaitGateBeforeSettlement(
+                postEntered.promise,
+                continuation,
+                "The exec continuation settled before explicit source delivery",
+              ),
+              signal,
+            );
+            expect(getPendingExecContinuations(continuationTarget)[0]).toBe(continuation);
+            releasePost.resolve();
+            await expect(withinTest(continuation, signal)).resolves.toBe("completed");
+            expect(getPendingExecContinuations(continuationTarget)).toEqual([]);
             const target = await sessionEvents.captureSessionEventTargetForHost(
               scope.agentId,
               scope.sessionKey,
             );
-            for (const text of ["USEFUL_SUCCESS code 0", "USEFUL_FAILURE code 1"]) {
-              const receipt = sessionEvents.enqueueSessionEventForHost(text, {
-                ...scope,
-                source: "exec",
-                expectedTarget: target,
-                abortSignal: signal,
-              });
-              await expect(withinTest(receipt.settled, signal)).resolves.toMatchObject({
-                status: "completed",
-                executionStarted: true,
-              });
-            }
+            const failure = sessionEvents.enqueueSessionEventForHost("USEFUL_FAILURE code 1", {
+              ...scope,
+              source: "exec",
+              expectedTarget: target,
+              abortSignal: signal,
+            });
+            await expect(withinTest(failure.settled, signal)).resolves.toMatchObject({
+              status: "completed",
+              executionStarted: true,
+            });
             expect(explicitPosts.mock.calls.map(([call]) => call.params.message)).toEqual([
               "The requested background result is ready",
               "The background operation failed; action is required",
@@ -355,6 +392,7 @@ it.for([false, true])(
           }
         } finally {
           release.resolve();
+          releasePost.resolve();
           for (const receipt of receipts) {
             receipt.cancel();
           }

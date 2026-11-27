@@ -24,6 +24,8 @@ import {
 import { captureExecRequestCancellation } from "./bash-process-control.js";
 import { appendOutput } from "./bash-process-registry.js";
 import { resetProcessRegistryForTests } from "./bash-process-registry.test-support.js";
+import { getPendingExecContinuations } from "./bash-tools.exec-continuations.js";
+import { trackExecContinuation } from "./bash-tools.exec-notify.js";
 import { EXEC_MANUAL_COLLECTION_FOLLOW_UP } from "./bash-tools.exec-output.js";
 import { startDeferredNotifyRun } from "./bash-tools.notify-on-exit-ack.test-support.js";
 import { createProcessTool } from "./bash-tools.process.js";
@@ -59,6 +61,22 @@ const startNotifyRun = (options: Partial<Parameters<typeof startDeferredNotifyRu
     notifyDeliveryContext: { channel: "telegram", to: "-100123", threadId: 42 },
     ...options,
   });
+async function startTrackedNotifyRun(
+  options: Partial<Parameters<typeof startDeferredNotifyRun>[0]> = {},
+) {
+  const process = await startNotifyRun({ notifyOnExitEmptySuccess: true, ...options });
+  const target = {
+    agentId: "main",
+    sessionKey: QUEUE_KEY,
+    sessionId: "main-origin",
+    runId: "notify-ack-run",
+  };
+  process.run.session.startedByRunId = target.runId;
+  trackExecContinuation(process.run.session);
+  const pending = getPendingExecContinuations(target);
+  expect(pending).toHaveLength(1);
+  return { ...process, target, continuationReceipt: pending[0]! };
+}
 async function finishNotifyRun(
   process: Awaited<ReturnType<typeof startNotifyRun>>,
   waitForAcceptance = true,
@@ -261,13 +279,14 @@ it("keeps a future completion after reading the running log", async () => {
 
 it("retries a completion once when system-event capacity opens", async () => {
   const fillers = fillSystemEventWakePool();
-  const process = await startNotifyRun();
+  const process = await startTrackedNotifyRun();
 
   await process.finish();
 
   expect(enqueueSessionEvent).toHaveBeenCalledTimes(1);
   expect(vi.mocked(enqueueSessionEvent).mock.results[0]?.type).toBe("throw");
   expect(contexts()).toEqual(fillers.map((event) => event.contextKey));
+  expect(getPendingExecContinuations(process.target)[0]).toBe(process.continuationReceipt);
 
   expect(consumeSelectedSystemEventEntries(QUEUE_KEY, [fillers[1]!])).toHaveLength(1);
 
@@ -280,6 +299,7 @@ it("retries a completion once when system-event capacity opens", async () => {
     vi.mocked(enqueueSessionEvent).mock.calls[0]?.[1].expectedTarget,
   );
   await expect(retried.value.accepted).resolves.toEqual({ ok: true });
+  expect(getPendingExecContinuations(process.target)[0]).toBe(process.continuationReceipt);
   expect(contexts().filter((context) => context === `exec:${process.run.session.id}`)).toHaveLength(
     1,
   );
@@ -290,18 +310,21 @@ it("retries a completion once when system-event capacity opens", async () => {
     status: "cancelled",
     executionStarted: false,
   });
+  await expect(process.continuationReceipt).resolves.toBe("skipped");
+  expect(getPendingExecContinuations(process.target)).toEqual([]);
   expect(peekSystemEventEntries(QUEUE_KEY)).toEqual([fillers[0], ...fillers.slice(2)]);
 });
 
 it("cancels a capacity retry when the terminal poll is acknowledged first", async () => {
   const fillers = fillSystemEventWakePool();
-  const process = await startNotifyRun();
+  const process = await startTrackedNotifyRun();
 
   await process.finish();
   expect(enqueueSessionEvent).toHaveBeenCalledTimes(1);
   expect(process.run.session.notifyOnExitRetryCancel).toBeTypeOf("function");
 
   acknowledgeInternalToolResult(await poll(process.run.session.id));
+  await expect(process.continuationReceipt).resolves.toBe("skipped");
   expect(process.run.session.notifyOnExitRetryCancel).toBeUndefined();
   expect(consumeSelectedSystemEventEntries(QUEUE_KEY, [fillers[1]!])).toHaveLength(1);
 
@@ -311,7 +334,7 @@ it("cancels a capacity retry when the terminal poll is acknowledged first", asyn
 
 it("cancels a capacity retry when the system-event lifecycle resets", async () => {
   fillSystemEventWakePool();
-  const process = await startNotifyRun();
+  const process = await startTrackedNotifyRun();
 
   await process.finish();
   expect(enqueueSessionEvent).toHaveBeenCalledTimes(1);
@@ -319,6 +342,7 @@ it("cancels a capacity retry when the system-event lifecycle resets", async () =
 
   resetSystemEventsForTest();
 
+  await expect(process.continuationReceipt).resolves.toBe("cancelled");
   expect(process.run.session.notifyOnExitRetryCancel).toBeUndefined();
   expect(peekSystemEventEntries(QUEUE_KEY)).toEqual([]);
   expect(enqueueSessionEvent).toHaveBeenCalledTimes(1);
@@ -337,11 +361,7 @@ it("cancels a capacity retry when its exec request is stopped", async () => {
     requestOwners = captureExecRequestOwners(identity);
   });
   expect(requestOwners).toHaveLength(1);
-  const process = await startDeferredNotifyRun({
-    spawn: supervisorSpawnMock,
-    sessionKey: QUEUE_KEY,
-    requestOwners,
-  });
+  const process = await startTrackedNotifyRun({ requestOwners });
 
   await process.finish();
   expect(enqueueSessionEvent).toHaveBeenCalledTimes(1);
@@ -351,11 +371,45 @@ it("cancels a capacity retry when its exec request is stopped", async () => {
   expect(cancellation.owners).toHaveLength(1);
   expect(cancellation.cancel()).toBe(true);
   await cancellation.settle();
+  await expect(process.continuationReceipt).resolves.toBe("cancelled");
   expect(process.run.session.notifyOnExitRetryCancel).toBeUndefined();
 
   expect(consumeSelectedSystemEventEntries(QUEUE_KEY, [fillers[1]!])).toHaveLength(1);
   expect(enqueueSessionEvent).toHaveBeenCalledTimes(1);
   expect(peekSystemEventEntries(QUEUE_KEY)).toEqual([fillers[0], ...fillers.slice(2)]);
+});
+
+it("settles a tracked continuation as failed when admission throws", async () => {
+  const process = await startTrackedNotifyRun();
+  vi.mocked(enqueueSessionEvent).mockImplementationOnce(() => {
+    throw new Error("synthetic admission refusal");
+  });
+
+  await process.finish();
+
+  await expect(process.continuationReceipt).resolves.toBe("failed");
+  expect(getPendingExecContinuations(process.target)).toEqual([]);
+  expect(peekSystemEventEntries(QUEUE_KEY)).toEqual([]);
+});
+
+it("settles a tracked continuation when output finalization fails before notification", async () => {
+  const process = await startTrackedNotifyRun();
+  const file = process.run.session.outputFile;
+  if (!file) {
+    throw new Error("Expected exec to own an output file");
+  }
+  const remove = file.remove.bind(file);
+  vi.spyOn(file, "remove").mockImplementationOnce(async () => {
+    await remove();
+    throw new Error("synthetic output finalization failure");
+  });
+
+  await process.finish();
+
+  await expect(process.continuationReceipt).resolves.toBe("failed");
+  expect(process.run.session).toMatchObject({ finalizationFailed: true, finalizing: false });
+  expect(getPendingExecContinuations(process.target)).toEqual([]);
+  expect(enqueueSessionEvent).not.toHaveBeenCalled();
 });
 
 it("consumes a finished completion that the model reads with process log", async () => {
