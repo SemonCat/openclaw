@@ -69,6 +69,26 @@ async function prepareYield(
 
 const sendError = { toolName: "sessions_send", error: "Gateway delivery is unconfirmed" };
 const execError = { toolName: "exec", error: "Command exited with code 1" };
+it.each([true, false])(
+  "reports a missing continuation only if the background command cannot wake the turn (%s)",
+  async (yieldExecWakeArmed) => {
+    const { terminal, prepared } = await prepareYield({
+      continuation: false,
+      attempt: {
+        yieldExecWakeArmed,
+        lastToolError: undefined,
+        toolMetas: [{ toolName: "exec" }],
+      },
+    });
+    const result = await resolveEmbeddedRunTerminal({ ...terminal, prepared });
+    expectComplete(result);
+    expect(result.result.meta).toMatchObject({ yielded: true });
+    expect(result.result.payloads ?? []).toEqual(
+      yieldExecWakeArmed ? [] : [{ text: YIELD_DIAGNOSTIC_TEXT }],
+    );
+  },
+);
+
 it.each([
   [[], sendError, true, "Agent run aborted"],
   [["Checking the task.", "Waiting for the child."], sendError, true, "Agent run aborted"],
