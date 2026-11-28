@@ -273,7 +273,7 @@ export function buildBuiltinChatCommands(
       "standard",
       {
         // Slack slash commands cannot identify a message-thread source; use addressed text.
-        nativeProviders: ["discord", "telegram"],
+        nativeProviders: ["discord", "telegram", "mattermost"],
         modelIndependent: "always",
         activeRunSafe: true,
         args: [

@@ -37,7 +37,7 @@ function agentModels<T>(models: T, model?: string) {
   return { agents: { defaults: { models, ...(model ? { model } : {}) } } };
 }
 function createNativeCommandsRegistry(
-  id: "discord" | "slack",
+  id: "discord" | "mattermost" | "slack",
   rename?: { key: string; name: string },
 ) {
   const plugin = createChannelTestPluginBase({
@@ -167,6 +167,19 @@ const restrictedConfig = (enabled: boolean, native?: boolean) => ({
 });
 
 describe("commands registry", () => {
+  it("offers /fork in the Mattermost native catalog and keeps Slack text-only", () => {
+    for (const provider of ["mattermost", "slack"] as const) {
+      setActivePluginRegistry(createNativeCommandsRegistry(provider));
+      const specs = listNativeCommandSpecsForConfig(
+        { commands: { native: true } },
+        { provider, includeBundledChannelFallback: false },
+      );
+      const supported = provider === "mattermost";
+      expect(nativeNameSet(specs).has("fork"), provider).toBe(supported);
+      expect(loadedCommand("fork", provider)?.key, provider).toBe(supported ? "fork" : undefined);
+    }
+  });
+
   it("registers /login natively for Discord, Slack, and Telegram", () => {
     expect(nativeNameSet(listNativeCommandSpecs()).has("login")).toBe(false);
     for (const provider of ["discord", "slack"] as const) {
