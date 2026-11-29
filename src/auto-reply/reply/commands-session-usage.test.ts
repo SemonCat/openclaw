@@ -238,7 +238,7 @@ describe("handleFastCommand", () => {
     });
   });
 
-  it.each(["/fast ultrafast", "/fast ultra", "/fast ULTRA"])(
+  it.each(["/fast ultrafast", "/fast ultra", "/fast ULTRA", "/ultrafast"])(
     "keeps the %s reply without a target entry",
     async (command) => {
       const params = fastParams(command, { sessionEntry: undefined });

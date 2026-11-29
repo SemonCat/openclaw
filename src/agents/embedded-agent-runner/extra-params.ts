@@ -31,6 +31,7 @@ import {
   createGoogleThinkingPayloadWrapper,
   createThinkingOnlyFinalTextWrapper,
 } from "../../plugin-sdk/provider-stream-shared.js";
+import { wrapConfiguredResponsesServiceTier } from "../../plugin-sdk/provider-stream.js";
 import {
   ensureProviderRuntimePluginHandle,
   getModelProviderRuntimePluginHandle,
@@ -571,23 +572,29 @@ export function applyExtraParamsToAgent(
     modelId,
     agentId,
   });
+  const providerStreamContext = {
+    config: options?.transportConfig ?? cfg,
+    agentDir,
+    workspaceDir,
+    agentId,
+    auth: options?.auth,
+    nativeWebSearchAllowedByToolPolicy,
+    ...selectedModel,
+    extraParams: effectiveExtraParams,
+    modelParams: { ...modelParams, ...agentModelParams },
+    modelCallUrgency: options?.modelCallUrgency,
+    thinkingLevel,
+    model,
+    streamFn: providerStreamBase,
+  };
   const pluginWrappedStreamFn =
-    providerRuntimeHandle.plugin?.wrapStreamFn?.({
-      config: options?.transportConfig ?? cfg,
-      agentDir,
-      workspaceDir,
-      agentId,
-      auth: options?.auth,
-      nativeWebSearchAllowedByToolPolicy,
-      ...selectedModel,
-      extraParams: effectiveExtraParams,
-      modelParams: { ...modelParams, ...agentModelParams },
-      modelCallUrgency: options?.modelCallUrgency,
-      thinkingLevel,
-      model,
-      streamFn: providerStreamBase,
-    }) ?? undefined;
-  agent.streamFn = pluginWrappedStreamFn ?? providerStreamBase;
+    providerRuntimeHandle.plugin?.wrapStreamFn?.(providerStreamContext) ?? undefined;
+  agent.streamFn =
+    pluginWrappedStreamFn ??
+    (providerRuntimeHandle.plugin
+      ? undefined
+      : wrapConfiguredResponsesServiceTier({ ...providerStreamContext, config: cfg })) ??
+    providerStreamBase;
   // Apply caller/config extra params outside provider defaults so explicit runtime
   // transport values can override provider-added defaults.
   const baseExtraParams =

@@ -1,6 +1,10 @@
 import { resolveOpenAIResponsesPayloadPolicy } from "@openclaw/ai/internal/openai-responses-payload-policy";
 import type { StreamFn } from "../agents/runtime/index.js";
-import { supportsOpenAIResponsesFastMode } from "../llm/providers/openai-fast-mode.js";
+import {
+  readConfiguredResponsesServiceTiers,
+  supportsOpenAIResponsesFastMode,
+  type OpenAIServiceTier,
+} from "../llm/providers/openai-fast-mode.js";
 import { createMinimaxFastModeWrapper } from "../llm/providers/stream-wrappers/minimax.js";
 import { resolveMoonshotThinkingKeep } from "../llm/providers/stream-wrappers/moonshot-thinking.js";
 import {
@@ -86,6 +90,7 @@ function resolveBooleanFastMode(
 function createResponsesServiceTierStream(
   ctx: ProviderWrapStreamFnContext,
   routed = false,
+  configuredTiers?: readonly OpenAIServiceTier[],
 ): StreamFn {
   const underlying = ctx.streamFn ?? streamSimple;
   const serviceTier = resolveOpenAIServiceTier(ctx.extraParams);
@@ -96,14 +101,16 @@ function createResponsesServiceTierStream(
     // Snapshot timed Auto once per request, including async replacement payloads.
     const fastMode = resolveOpenAIFastMode(ctx.extraParams);
     const tier = fastMode
-      ? fastMode === "ultrafast"
+      ? fastMode === "ultrafast" && (!configuredTiers || configuredTiers.includes("ultrafast"))
         ? "ultrafast"
-        : "priority"
+        : !configuredTiers || configuredTiers.includes("priority")
+          ? "priority"
+          : undefined
       : fastMode === false && serviceTier
         ? "default"
         : serviceTier;
-    // Proxies opt in only after qualifying their upstream route. Native callers
-    // retain their existing endpoint and Fast eligibility policy.
+    // Custom routes use their configured protocol. Native callers retain their
+    // existing endpoint and Fast eligibility policy.
     const eligible = routed
       ? model.api === "openai-responses"
       : resolveOpenAIResponsesPayloadPolicy(model, { storeMode: "disable" }).allowsServiceTier &&
@@ -117,6 +124,13 @@ function createResponsesServiceTierStream(
       }
     });
   };
+}
+
+export function wrapConfiguredResponsesServiceTier(
+  ctx: ProviderWrapStreamFnContext,
+): StreamFn | undefined {
+  const tiers = ctx.model && readConfiguredResponsesServiceTiers(ctx.model, ctx.config);
+  return tiers?.length ? createResponsesServiceTierStream(ctx, true, tiers) : undefined;
 }
 
 /** Builds provider hook objects for one supported stream-wrapper family. */

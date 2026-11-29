@@ -252,7 +252,11 @@ export const handleUsageCommand: CommandHandler = defineAuthorizedTextCommand(
 );
 
 export const handleFastCommand: CommandHandler = defineAuthorizedTextCommand(
-  { label: "/fast", match: (body) => matchCommandPrefix(body, "/fast"), silentUnauthorized: true },
+  {
+    label: "/fast",
+    match: (body) => (body === "/ultrafast" ? "ultrafast" : matchCommandPrefix(body, "/fast")),
+    silentUnauthorized: true,
+  },
   async (params, rawArgs) => {
     const rawMode = normalizeLowercaseStringOrEmpty(rawArgs);
     if (!rawMode || rawMode === "status") {

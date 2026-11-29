@@ -562,6 +562,9 @@ export function buildBuiltinChatCommands(
         ],
       ),
     }),
+    defineBuiltinCommand("ultrafast", "Select Ultrafast for this session.", "options", "standard", {
+      modelIndependent: "always",
+    }),
     defineBuiltinCommand("reasoning", "Toggle reasoning visibility.", "options", "standard", {
       modelIndependent: "directive",
       textAliases: ["/reasoning", "/reason"],

@@ -3,9 +3,16 @@
  */
 import type { FastMode } from "@openclaw/normalization-core/string-coerce";
 import { normalizeFastMode } from "../auto-reply/thinking.shared.js";
+import {
+  findConfiguredProviderModel,
+  resolveMergedModelProviderConfig,
+} from "../config/model-provider-config.js";
 import type { SessionEntry } from "../config/sessions.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { normalizeOpenAIServiceTier } from "../llm/providers/openai-fast-mode.js";
+import {
+  normalizeOpenAIServiceTier,
+  readConfiguredResponsesServiceTiers,
+} from "../llm/providers/openai-fast-mode.js";
 import { type FastModeSource, resolveFastModeModelAutoOnSeconds } from "../shared/fast-mode.js";
 import { resolveAgentConfig } from "./agent-scope.js";
 import { resolveAliasedParamValue, resolveModelExtraParamSources } from "./model-extra-params.js";
@@ -75,7 +82,7 @@ export function resolveFastModeState(params: {
   }
 
   const tier =
-    params.provider === "openai"
+    mode === undefined
       ? normalizeOpenAIServiceTier(
           resolveAliasedParamValue(
             [defaultParams, modelParams, agentModelParams, agentParams],
@@ -83,10 +90,27 @@ export function resolveFastModeState(params: {
           ),
         )
       : undefined;
+  const nativeTier = params.provider === "openai" ? tier : undefined;
+  const providerConfig =
+    tier && !nativeTier ? resolveMergedModelProviderConfig(params.cfg, params.provider) : undefined;
+  const model = findConfiguredProviderModel(providerConfig, params.provider, params.model);
+  const configuredTiers = providerConfig
+    ? readConfiguredResponsesServiceTiers(
+        {
+          api: model?.api ?? providerConfig.api,
+          params: model?.params,
+          provider: params.provider,
+        },
+        params.cfg,
+      )
+    : undefined;
   const requestMode =
-    mode ?? (tier || isMagpieCodexModel(params.provider, params.model) ? undefined : false);
-  if (mode === undefined && tier) {
-    mode = tier === "ultrafast" ? "ultrafast" : tier === "priority";
+    mode ??
+    (nativeTier || configuredTiers?.length || isMagpieCodexModel(params.provider, params.model)
+      ? undefined
+      : false);
+  if (mode === undefined && nativeTier) {
+    mode = nativeTier === "ultrafast" ? "ultrafast" : nativeTier === "priority";
     source = "config";
   }
 

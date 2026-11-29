@@ -33,7 +33,7 @@ export function hasModelChoiceAccountPin(choice: ModelChoice): boolean {
 /** Account observations are never model metadata donors or native-login readiness. */
 function resolveModelCatalogServiceTiers(params: {
   snapshot: ModelCatalogSnapshot;
-  entry: Pick<ModelCatalogEntry, "provider" | "id">;
+  entry: Pick<ModelCatalogEntry, "provider" | "id" | "api">;
   evaluation: ModelAuthAvailabilityEvaluation;
   runtimeId?: string;
   modelServiceTiers?: readonly string[];
@@ -45,12 +45,19 @@ function resolveModelCatalogServiceTiers(params: {
   if (
     !params.isCurrent() ||
     evaluation.availability !== true ||
-    !credential ||
-    credential.source === "harness" ||
-    !route ||
+    credential?.source === "harness" ||
     !runtimeId
   ) {
     return undefined;
+  }
+  const declaredTiers =
+    runtimeId === "openclaw" &&
+    normalizeProviderId(entry.provider) !== "openai" &&
+    (route?.api ?? entry.api) === "openai-responses"
+      ? params.modelServiceTiers
+      : undefined;
+  if (!route || !credential) {
+    return declaredTiers?.slice();
   }
   // API-key Responses tiers are a route contract; the ChatGPT catalog cannot describe them.
   if (
@@ -71,7 +78,7 @@ function resolveModelCatalogServiceTiers(params: {
       (provider) => normalizeProviderId(provider) === normalizeProviderId(entry.provider),
     )
   ) {
-    return undefined;
+    return declaredTiers?.slice();
   }
   const outcome = snapshot.providerOutcomes?.find(
     (candidate) =>
@@ -79,7 +86,7 @@ function resolveModelCatalogServiceTiers(params: {
       candidate.profileId === credential.profileId,
   );
   if (outcome?.status !== "ready") {
-    return undefined;
+    return declaredTiers?.slice();
   }
   const observation = outcome.modelServiceTiers?.find(
     (candidate) =>
@@ -92,7 +99,11 @@ function resolveModelCatalogServiceTiers(params: {
         route,
       }),
   );
-  return observation ? [...observation.serviceTiers] : undefined;
+  return observation
+    ? (declaredTiers?.filter((tier) => observation.serviceTiers.includes(tier)) ?? [
+        ...observation.serviceTiers,
+      ])
+    : declaredTiers?.slice();
 }
 
 /** Harness policy can remove tiers from account/route evidence, never grant new ones. */

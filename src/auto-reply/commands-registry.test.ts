@@ -355,6 +355,17 @@ describe("commands registry", () => {
     ]);
   });
 
+  it("lists the standalone Ultrafast command in the native catalog", () => {
+    expect(chatCommand("ultrafast")).toMatchObject({
+      nativeName: "ultrafast",
+      textAliases: ["/ultrafast"],
+      category: "options",
+    });
+    expect(nativeNameSet(listNativeCommandSpecs({ provider: "mattermost" })).has("ultrafast")).toBe(
+      true,
+    );
+  });
+
   it.each([
     ["/help", "help"],
     ["/help:", "help"],

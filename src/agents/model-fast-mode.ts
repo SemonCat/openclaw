@@ -1,6 +1,7 @@
 import { supportsNativeOpenAIResponsesEndpoint } from "@openclaw/ai/internal/openai-responses-payload-policy";
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { readConfiguredResponsesServiceTiers } from "../llm/providers/openai-fast-mode.js";
 import type { ProviderFastModePolicyContext } from "../plugin-sdk/provider-model-types.js";
 import { getPluginMetadataSnapshotCache, withPluginCache } from "../plugins/plugin-cache.js";
 import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
@@ -35,6 +36,8 @@ export function createModelSpeedPolicyResolver(params: {
             return [
               provider,
               {
+                pluginOwned:
+                  Boolean(registered) || params.metadataSnapshot.owners.providers.has(provider),
                 resolveFastModeSupport:
                   registered?.resolveFastModeSupport ?? policy?.resolveFastModeSupport,
                 resolveServiceTiers: registered?.resolveServiceTiers ?? policy?.resolveServiceTiers,
@@ -58,6 +61,23 @@ export function createModelSpeedPolicyResolver(params: {
       return {};
     }
     const route = evaluation.selectedRoute ?? entry;
+    const configuredTiers =
+      (runtimeId ?? entry.nativeRuntime) === "openclaw" &&
+      !policy.pluginOwned &&
+      !policy.resolveFastModeSupport &&
+      !policy.resolveServiceTiers
+        ? readConfiguredResponsesServiceTiers(
+            { api: route.api, params: entry.params, provider: entry.provider },
+            params.cfg,
+          )
+        : undefined;
+    if (configuredTiers?.length) {
+      return {
+        supportsFastMode:
+          configuredTiers.includes("priority") || configuredTiers.includes("ultrafast"),
+        serviceTiers: configuredTiers,
+      };
+    }
     if (!policy.resolveFastModeSupport && !policy.resolveServiceTiers) {
       return {
         supportsFastMode: undefined,
